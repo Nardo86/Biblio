@@ -45,57 +45,81 @@ async function openDocument(filePath) {
   return pdfjs.getDocument(options).promise;
 }
 
+async function extractMetadata(doc) {
+  let info = {};
+  let xmp = null;
+  try {
+    const meta = await doc.getMetadata();
+    info = meta.info || {};
+    xmp = meta.metadata || null;
+  } catch {
+    info = {};
+  }
+  const xmpGet = (key) => {
+    try {
+      return xmp && typeof xmp.get === 'function' ? clean(xmp.get(key)) : null;
+    } catch {
+      return null;
+    }
+  };
+  return {
+    title: clean(info.Title) || xmpGet('dc:title') || null,
+    author: clean(info.Author) || xmpGet('dc:creator') || null,
+    year: yearFromDate(info.CreationDate) || yearFromDate(xmpGet('xmp:createdate')) || yearFromDate(xmpGet('dc:date')),
+    language: xmpGet('dc:language'),
+    description: clean(info.Subject) || xmpGet('dc:description') || null,
+    publisher: xmpGet('dc:publisher') || null,
+  };
+}
+
+/**
+ * Render a single page to a JPEG buffer at (about) targetWidth pixels wide.
+ * Scanned pages can be huge, so the scale is capped by the target width instead
+ * of being floored at a large value.
+ * @returns {Promise<Buffer>} jpeg bytes
+ */
+async function renderPageToJpeg(doc, pageNumber = 1, targetWidth = 600) {
+  const page = await doc.getPage(Math.min(Math.max(pageNumber, 1), doc.numPages));
+  const base = page.getViewport({ scale: 1 });
+  const scale = Math.min(Math.max(targetWidth / base.width, 0.02), 3);
+  const viewport = page.getViewport({ scale });
+  const canvas = createCanvas(Math.ceil(viewport.width), Math.ceil(viewport.height));
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  await page.render({ canvasContext: ctx, viewport, intent: 'display' }).promise;
+  page.cleanup();
+  return canvas.encode('jpeg', 82);
+}
+
 export async function readPdfMetadata(filePath) {
   const doc = await openDocument(filePath);
   try {
-    let info = {};
-    let xmp = null;
-    try {
-      const meta = await doc.getMetadata();
-      info = meta.info || {};
-      xmp = meta.metadata || null;
-    } catch {
-      info = {};
-    }
-    const xmpGet = (key) => {
-      try {
-        return xmp && typeof xmp.get === 'function' ? clean(xmp.get(key)) : null;
-      } catch {
-        return null;
-      }
-    };
-    const metadata = {
-      title: clean(info.Title) || xmpGet('dc:title') || null,
-      author: clean(info.Author) || xmpGet('dc:creator') || null,
-      year: yearFromDate(info.CreationDate) || yearFromDate(xmpGet('xmp:createdate')) || yearFromDate(xmpGet('dc:date')),
-      language: xmpGet('dc:language'),
-      description: clean(info.Subject) || xmpGet('dc:description') || null,
-      publisher: xmpGet('dc:publisher') || null,
-    };
-    return { metadata, pageCount: doc.numPages };
+    return { metadata: await extractMetadata(doc), pageCount: doc.numPages };
+  } finally {
+    await doc.destroy().catch(() => {});
+  }
+}
+
+export async function renderPdfPage(filePath, pageNumber = 1, targetWidth = 600) {
+  const doc = await openDocument(filePath);
+  try {
+    return await renderPageToJpeg(doc, pageNumber, targetWidth);
   } finally {
     await doc.destroy().catch(() => {});
   }
 }
 
 /**
- * Render one page to a JPEG buffer.
- * @returns {Promise<Buffer>} jpeg bytes
+ * Metadata plus a cover rendered from the first page only, opening the file
+ * once. Used by the cover worker child process.
  */
-export async function renderPdfPage(filePath, pageNumber = 1, targetWidth = 600) {
+export async function inspectPdf(filePath, { coverWidth = 600, withCover = true } = {}) {
   const doc = await openDocument(filePath);
   try {
-    const page = await doc.getPage(Math.min(Math.max(pageNumber, 1), doc.numPages));
-    const base = page.getViewport({ scale: 1 });
-    const scale = Math.min(Math.max(targetWidth / base.width, 0.4), 3);
-    const viewport = page.getViewport({ scale });
-    const canvas = createCanvas(Math.ceil(viewport.width), Math.ceil(viewport.height));
-    const ctx = canvas.getContext('2d');
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    await page.render({ canvasContext: ctx, viewport, intent: 'display' }).promise;
-    page.cleanup();
-    return await canvas.encode('jpeg', 82);
+    const metadata = await extractMetadata(doc);
+    const cover = withCover ? await renderPageToJpeg(doc, 1, coverWidth) : null;
+    return { metadata, pageCount: doc.numPages, cover };
   } finally {
     await doc.destroy().catch(() => {});
   }

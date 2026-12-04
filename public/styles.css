@@ -210,10 +210,22 @@ body.reading .view { padding: 0; max-width: none; }
 }
 .reader-bar .zoom-label { color: #b9b9c2; min-width: 44px; text-align: center; }
 
-.pdf-scroll { flex: 1; overflow: auto; padding: 22px 0 60px; scroll-behavior: auto; }
-.pdf-page { margin: 0 auto 18px; background: #fff; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35); position: relative; }
-.pdf-page canvas { display: block; }
-.pdf-page .ph { display: grid; place-items: center; color: #999; font-size: 12px; height: 100%; }
+/* PDF: one page at a time; gestures are handled with Pointer Events, so the
+   browser must not steal pans, pinches or double taps. */
+.pdf-viewport {
+  position: relative; flex: 1; overflow: hidden; background: #2b2b30;
+  touch-action: none; overscroll-behavior: contain;
+  user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent;
+  cursor: grab;
+}
+.pdf-viewport:active { cursor: grabbing; }
+.pdf-stage { position: absolute; top: 0; left: 0; transform-origin: 0 0; will-change: transform; }
+.pdf-canvas {
+  position: absolute; top: 0; left: 0; display: block; background: #fff;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.45);
+}
+.pdf-viewport .reader-loading { position: absolute; inset: 0; background: #2b2b30; }
+.pdf-viewport .reader-loading[hidden] { display: none; }
 
 .epub-frame-wrap { flex: 1; overflow: hidden; background: #fff; display: flex; justify-content: center; }
 .epub-frame { width: 100%; max-width: 900px; height: 100%; border: 0; background: #fff; }

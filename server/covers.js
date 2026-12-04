@@ -3,6 +3,7 @@
 // placeholders. Everything is produced locally, no external image service.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
 import { createCanvas, loadImage } from '@napi-rs/canvas';
 
 export const COVER_WIDTH = 480;
@@ -133,6 +134,12 @@ export function placeholderSvg({ title, author }) {
   <text x="240" y="372" text-anchor="middle" font-family="Georgia, serif" font-size="132" fill="rgba(255,255,255,0.92)">${esc(initials)}</text>
   <text x="240" y="470" text-anchor="middle" font-family="system-ui, sans-serif" font-size="20" fill="rgba(255,255,255,0.85)">${esc(shortTitle)}</text>
 </svg>`;
+}
+
+/** Absolute path and file name of the cover for a library file. */
+export function coverPathFor(coversDir, key) {
+  const name = `${key}.jpg`;
+  return { name, path: path.join(coversDir, name) };
 }
 
 export function writeCoverFile(coversDir, key, buffer) {

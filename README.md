@@ -11,16 +11,22 @@ SQLite interno: nessun servizio esterno, nessuna chiamata di rete a runtime.
   e data di modifica vengono saltati, quelli spariti dal disco vengono segnati come mancanti.
 - **Metadati** da EPUB (titolo, autore, anno, lingua, descrizione, editore) e da PDF (dizionario
   Info e XMP). Se mancano, il titolo viene ricavato dal nome del file.
-- **Copertine**: immagine di copertina dell'EPUB se presente, altrimenti prima pagina del PDF o
-  prima pagina di testo dell'EPUB resa come immagine. Chi non ha copertina riceve una card
-  colorata deterministica con le iniziali. Tutto generato in locale.
+- **Copertine**: immagine di copertina dell'EPUB se presente, altrimenti la **sola prima pagina**
+  del PDF a scala ridotta (600 px di larghezza) o la prima pagina di testo dell'EPUB resa come
+  immagine. Chi non ha copertina riceve una card colorata deterministica con le iniziali. Tutto
+  generato in locale; per i PDF metadati e copertina si ricavano in un processo separato, così una
+  scansione da 30 MB non blocca il resto dell'app.
 - **Libreria**: vista griglia o elenco, ricerca su titolo e autore, filtri per autore e formato,
   ordinamento. Scheda libro con tutti i dati e modifica manuale di titolo/autore/anno/descrizione
   (le modifiche manuali non vengono mai sovrascritte dalle scansioni successive).
-- **Lettore**: PDF con pdf.js incluso nell'app (navigazione pagina, zoom, scorrimento continuo);
-  EPUB servito dall'app con capitoli in iframe isolato, controllo dimensione testo e zoom.
-  La posizione di lettura (pagina PDF, capitolo+scroll EPUB) viene salvata e ripristinata alla
-  riapertura; la home mostra "Continua a leggere".
+- **Lettore PDF** con pdf.js incluso nell'app (nessuna CDN): una pagina per volta, resa nel
+  browser e liberata appena esci dalla pagina, così anche un PDF scansionato di centinaia di
+  pagine resta leggero. Gesti con Pointer Events: pinch zoom (100%–400%), pan a due dita, swipe
+  per cambiare pagina, doppio tap che riapplica l'ultimo zoom usato centrandolo sul punto toccato.
+  Frecce, rotella e barra dei pulsanti funzionano anche da desktop.
+- **Lettore EPUB** servito dall'app con capitoli in iframe isolato, controllo dimensione testo e zoom.
+  La posizione di lettura (pagina PDF + livello di zoom, capitolo+scroll EPUB) viene salvata e
+  ripristinata alla riapertura; la home mostra "Continua a leggere".
 
 ## Avvio rapido con Docker
 
@@ -121,9 +127,11 @@ server/            Express + SQLite
   covers.js        copertine: normalizzazione, card di testo, segnaposto SVG
   metadata/epub.js OPF, spine, capitoli, risorse interne all'EPUB
   metadata/pdf.js  metadati e rendering della prima pagina con pdf.js
+  pdf-cover.js     lancia il worker che estrae metadati e copertina del PDF
+  pdf-cover-worker.js  processo separato: prima pagina -> JPEG 600 px
 public/            frontend vanilla JS (nessun bundler)
   app.js           routing, libreria, scheda libro
-  reader-pdf.js    lettore PDF (pdf.js)
+  reader-pdf.js    lettore PDF: una pagina per volta, gesti Pointer Events
   reader-epub.js   lettore EPUB (iframe isolato)
 tools/             script di supporto (vendor pdf.js, libreria di esempio, smoke test)
 sample-library/    due EPUB e due PDF di esempio
