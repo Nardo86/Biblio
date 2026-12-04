@@ -4,8 +4,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { readEpubMetadata, firstChapterText } from './metadata/epub.js';
-import { readPdfMetadata, renderPdfPage } from './metadata/pdf.js';
-import { coverKeyFor, normalizeImage, renderTextCover, writeCoverFile } from './covers.js';
+import { coverKeyFor, coverPathFor, normalizeImage, renderTextCover, writeCoverFile } from './covers.js';
+import { inspectPdfInChild } from './pdf-cover.js';
 
 const SUPPORTED = new Set(['.epub', '.pdf']);
 const SKIP_DIRS = new Set(['.git', 'node_modules', '__MACOSX', '.Trash', '.Trashes', '@eaDir', '$RECYCLE.BIN']);
@@ -289,10 +289,35 @@ export class ScanManager {
       publisher: null, pageCount: null, coverFile: null, coverSource: null, error: null,
     };
 
+    // PDFs are parsed and covered in a child process: opening a 30 MB scan and
+    // rasterising its first page must never block the HTTP server, and a file
+    // that makes the child fail is logged and skipped without stopping the scan.
+    if (file.format === 'pdf') {
+      const target = coverPathFor(this.config.coversDir, coverKeyFor(file.path));
+      try {
+        const job = await inspectPdfInChild(file.path, { coverPath: target.path, coverWidth: 600 });
+        const m = job.metadata || {};
+        meta.title = m.title || null;
+        meta.author = m.author || null;
+        meta.year = m.year || null;
+        meta.language = m.language || null;
+        meta.description = m.description || null;
+        meta.publisher = m.publisher || null;
+        meta.pageCount = job.pageCount || null;
+        if (job.cover) {
+          meta.coverFile = target.name;
+          meta.coverSource = 'rendered';
+        }
+      } catch (err) {
+        console.warn(`[scan] pdf error on ${file.path}: ${err.message}`);
+      }
+      if (!meta.title) meta.title = titleFromFilename(file.path);
+      return meta;
+    }
+
     let parsed = null;
     try {
-      if (file.format === 'epub') parsed = this.readEpub(file.path);
-      else parsed = await readPdfMetadata(file.path);
+      parsed = this.readEpub(file.path);
     } catch (err) {
       meta.error = err.message.slice(0, 500);
       console.warn(`[scan] metadata error on ${file.path}: ${err.message}`);
@@ -338,8 +363,8 @@ export class ScanManager {
       }
     }
     if (file.format === 'pdf') {
-      const jpeg = await renderPdfPage(file.path, 1, 600);
-      return { file: writeCoverFile(this.config.coversDir, key, jpeg), source: 'rendered' };
+      // Handled by the cover worker in processFile.
+      return { file: null, source: null };
     }
     // EPUB without a usable cover image: draw the first content page as text.
     const title = (parsed && parsed.metadata && parsed.metadata.title) || titleFromFilename(file.path);
