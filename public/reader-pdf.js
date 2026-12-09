@@ -1,17 +1,40 @@
-// PDF reader: pdf.js (bundled locally) rendering every page into a continuous
-// scrolling column, with zoom and per-page lazy rendering.
+// PDF reader: one page at a time (plus a light prefetch of the neighbour),
+// driven by Pointer Events — pinch zoom, pan, swipe, and a double tap that
+// re-applies the last zoom level around the tapped point. The zoom level is
+// remembered per book in the reading position.
 const pdfjsLib = await import('/vendor/pdfjs/pdf.mjs');
 pdfjsLib.GlobalWorkerOptions.workerSrc = '/vendor/pdfjs/pdf.worker.mjs';
 
-const MIN_ZOOM = 0.5;
+const MIN_ZOOM = 1; // 1 = page fitted to the viewport
 const MAX_ZOOM = 4;
+const DEFAULT_TAP_ZOOM = 2;
+// A single rendered page never needs more than this: it keeps a 400-page scan
+// from ballooning the tab while the user zooms in and out.
+const MAX_CANVAS_PIXELS = 6_000_000;
+const DOUBLE_TAP_MS = 300;
+const DOUBLE_TAP_PX = 30;
+const SWIPE_MIN_PX = 55;
+const EDGE_OVERSHOOT_PX = 70;
+const SLIDE_MS = 180;
+
+function clamp(value, min, max) {
+  return Math.min(Math.max(value, min), max);
+}
+
+function wait(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 export async function mount(container, { book, savePosition }) {
   const position = book.position || {};
   const startPage = Math.max(1, Number(position.page) || 1);
+  const savedZoom = clamp(Number(position.zoom) || MIN_ZOOM, MIN_ZOOM, MAX_ZOOM);
+  const savedTapZoom = Number(position.lastZoom) > MIN_ZOOM + 0.01
+    ? clamp(Number(position.lastZoom), MIN_ZOOM, MAX_ZOOM)
+    : DEFAULT_TAP_ZOOM;
 
   container.innerHTML = `
-    <div class="reader">
+    <div class="reader pdf-reader">
       <div class="reader-bar">
         <a class="btn" href="#/book/${book.id}" style="border:0;background:transparent;color:#ddd">← Scheda</a>
         <span class="title">${escapeHtml(book.title || 'PDF')}</span>
@@ -23,205 +46,583 @@ export async function mount(container, { book, savePosition }) {
         <button type="button" data-act="zoom-out" title="Riduci">−</button>
         <span class="zoom-label">100%</span>
         <button type="button" data-act="zoom-in" title="Ingrandisci">+</button>
-        <button type="button" data-act="fit" title="Adatta alla larghezza">Adatta</button>
+        <button type="button" data-act="fit" title="Adatta alla pagina">Adatta</button>
       </div>
-      <div class="pdf-scroll" id="pdf-scroll"><div class="reader-loading">Caricamento del PDF…</div></div>
+      <div class="pdf-viewport" id="pdf-viewport">
+        <div class="pdf-stage" id="pdf-stage"></div>
+        <div class="reader-loading" id="pdf-loading">Caricamento del PDF…</div>
+      </div>
     </div>`;
 
-  const scrollEl = container.querySelector('#pdf-scroll');
+  const viewportEl = container.querySelector('#pdf-viewport');
+  const stageEl = container.querySelector('#pdf-stage');
+  const loadingEl = container.querySelector('#pdf-loading');
   const pageInput = container.querySelector('.page-input');
   const pageTotal = container.querySelector('.page-total');
   const zoomLabel = container.querySelector('.zoom-label');
 
   const state = {
     doc: null,
-    entries: [],
-    zoom: 1,
-    currentPage: startPage,
-    rendered: false,
+    numPages: 0,
+    page: startPage,
+    zoom: savedZoom,
+    lastZoom: savedTapZoom,
+    tx: 0,
+    ty: 0,
+    fit: { w: 600, h: 800 },
+    canvas: null,
+    renderTask: null,
+    prefetchTask: null,
+    renderToken: 0,
+    prefetched: new Map(),
+    // The adjacent page, rendered ahead: a swipe then turns the page instantly.
+    neighbour: null,
     destroyed: false,
     saveTimer: null,
-    scrollTimer: null,
-    baseWidth: 612,
-    baseHeight: 792,
+    settleTimer: null,
+    resizeTimer: null,
+    wheelTimer: null,
+    wheelAccum: 0,
   };
 
-  const doc = await pdfjsLib.getDocument({
-    url: `/api/books/${book.id}/file`,
-    standardFontDataUrl: '/vendor/pdfjs/standard_fonts/',
-    cMapUrl: '/vendor/pdfjs/cmaps/',
-    cMapPacked: true,
-  }).promise;
+  let doc;
+  try {
+    doc = await pdfjsLib.getDocument({
+      url: `/api/books/${book.id}/file`,
+      standardFontDataUrl: '/vendor/pdfjs/standard_fonts/',
+      cMapUrl: '/vendor/pdfjs/cmaps/',
+      cMapPacked: true,
+      // Only fetch the byte ranges pdf.js actually needs: a 30 MB scan does not
+      // get pulled into memory whole.
+      disableAutoFetch: true,
+      disableStream: false,
+    }).promise;
+  } catch (err) {
+    console.warn('cannot open pdf', err);
+    loadingEl.textContent = 'Impossibile aprire questo PDF.';
+    return () => {};
+  }
+
   state.doc = doc;
-  if (state.destroyed) return () => {};
+  state.numPages = doc.numPages;
+  if (state.destroyed) {
+    try { doc.destroy(); } catch { /* ignore */ }
+    return () => {};
+  }
+  state.page = clamp(startPage, 1, state.numPages);
+  pageTotal.textContent = `/ ${state.numPages}`;
 
-  const firstPage = await doc.getPage(1);
-  const firstViewport = firstPage.getViewport({ scale: 1 });
-  state.baseWidth = firstViewport.width;
-  state.baseHeight = firstViewport.height;
-  pageTotal.textContent = `/ ${doc.numPages}`;
-
-  scrollEl.innerHTML = '';
-  const observer = new IntersectionObserver(
-    (entries) => {
-      for (const entry of entries) {
-        if (entry.isIntersecting) {
-          const target = state.entries.find((item) => item.wrapper === entry.target);
-          if (target) renderPage(target);
-        }
-      }
-    },
-    { root: scrollEl, rootMargin: '900px 0px' },
-  );
-
-  for (let num = 1; num <= doc.numPages; num += 1) {
-    const wrapper = document.createElement('div');
-    wrapper.className = 'pdf-page';
-    wrapper.dataset.page = String(num);
-    wrapper.innerHTML = `<div class="ph">pagina ${num}</div>`;
-    scrollEl.appendChild(wrapper);
-    const item = { num, wrapper, rendered: false, rendering: false, scale: 1 };
-    state.entries.push(item);
-    observer.observe(wrapper);
+  async function getPage(num) {
+    const cached = state.prefetched.get(num);
+    if (cached) {
+      state.prefetched.delete(num);
+      return cached;
+    }
+    return state.doc.getPage(num);
   }
 
-  function applyLayout() {
-    const available = Math.max(scrollEl.clientWidth - 40, 240);
-    const fitScale = Math.min(available / state.baseWidth, 3);
-    for (const item of state.entries) {
-      const scale = fitScale * state.zoom;
-      const width = Math.round(state.baseWidth * scale);
-      const height = Math.round(state.baseHeight * scale);
-      if (item.scale !== scale) {
-        item.scale = scale;
-        item.rendered = false;
-        item.wrapper.innerHTML = `<div class="ph">pagina ${item.num}</div>`;
-      }
-      item.wrapper.style.width = `${width}px`;
-      item.wrapper.style.height = `${height}px`;
-    }
+  /** Fit the first page inside the viewport; every page shares this box. */
+  async function computeFit() {
+    const first = await state.doc.getPage(1);
+    const base = first.getViewport({ scale: 1 });
+    const vw = viewportEl.clientWidth || 600;
+    const vh = viewportEl.clientHeight || 800;
+    const pad = 16;
+    const scale = Math.min((vw - pad * 2) / base.width, (vh - pad * 2) / base.height);
+    state.fit = {
+      w: Math.max(80, Math.round(base.width * scale)),
+      h: Math.max(80, Math.round(base.height * scale)),
+    };
+    stageEl.style.width = `${state.fit.w}px`;
+    stageEl.style.height = `${state.fit.h}px`;
+  }
+
+  function clampPanX(tx) {
+    const vw = viewportEl.clientWidth;
+    const zw = state.fit.w * state.zoom;
+    return zw <= vw ? (vw - zw) / 2 : clamp(tx, vw - zw, 0);
+  }
+
+  function clampPanY(ty) {
+    const vh = viewportEl.clientHeight;
+    const zh = state.fit.h * state.zoom;
+    return zh <= vh ? (vh - zh) / 2 : clamp(ty, vh - zh, 0);
+  }
+
+  function clampOffsets() {
+    state.tx = clampPanX(state.tx);
+    state.ty = clampPanY(state.ty);
+  }
+
+  function applyTransform(animate = false) {
+    stageEl.style.transition = animate ? `transform ${SLIDE_MS}ms ease-out` : 'none';
+    stageEl.style.transform = `translate3d(${state.tx}px, ${state.ty}px, 0) scale(${state.zoom})`;
     zoomLabel.textContent = `${Math.round(state.zoom * 100)}%`;
-    // Re-render whatever is on screen after a zoom change.
-    requestAnimationFrame(() => renderVisible());
   }
 
-  async function renderPage(item) {
-    if (item.rendered || item.rendering || state.destroyed) return;
-    item.rendering = true;
+  /**
+   * Render one page into a canvas. The canvas is displayed at the fitted size
+   * and the stage transform does the zooming; the backing store is rendered
+   * larger (bounded by MAX_CANVAS_PIXELS) so text stays sharp when zoomed.
+   */
+  async function renderPageInto(canvas, num, { slot = 'main' } = {}) {
+    const page = await getPage(num);
+    const base = page.getViewport({ scale: 1 });
+    const cssScale = state.fit.w / base.width;
+    const cssViewport = page.getViewport({ scale: cssScale });
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const quality = Math.min(state.zoom, 3);
+    const maxScale = Math.sqrt(MAX_CANVAS_PIXELS / (base.width * base.height));
+    const renderScale = Math.max(0.2, Math.min(cssScale * dpr * quality, maxScale));
+    const renderViewport = page.getViewport({ scale: renderScale });
+
+    canvas.width = Math.max(1, Math.floor(renderViewport.width));
+    canvas.height = Math.max(1, Math.floor(renderViewport.height));
+    canvas.style.width = `${Math.round(cssViewport.width)}px`;
+    canvas.style.height = `${Math.round(cssViewport.height)}px`;
+    canvas.style.top = `${Math.max(0, Math.round((state.fit.h - cssViewport.height) / 2))}px`;
+
+    const ctx = canvas.getContext('2d', { alpha: false });
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    const task = page.render({ canvasContext: ctx, viewport: renderViewport });
+    if (slot === 'prefetch') state.prefetchTask = task;
+    else state.renderTask = task;
     try {
-      const page = await doc.getPage(item.num);
-      if (state.destroyed || item.rendered) return;
-      const viewport = page.getViewport({ scale: item.scale });
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.floor(viewport.width * dpr);
-      canvas.height = Math.floor(viewport.height * dpr);
-      canvas.style.width = `${Math.floor(viewport.width)}px`;
-      canvas.style.height = `${Math.floor(viewport.height)}px`;
-      const ctx = canvas.getContext('2d');
-      await page.render({ canvasContext: ctx, viewport, transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined }).promise;
-      item.wrapper.innerHTML = '';
-      item.wrapper.appendChild(canvas);
-      item.wrapper.style.width = canvas.style.width;
-      item.wrapper.style.height = canvas.style.height;
-      item.rendered = true;
-      page.cleanup();
+      await task.promise;
     } catch (err) {
-      if (!state.destroyed) console.warn(`page ${item.num} failed`, err);
+      if (err && err.name !== 'RenderingCancelledException') console.warn(`page ${num} failed`, err);
+      return false;
     } finally {
-      item.rendering = false;
+      if (slot === 'prefetch' && state.prefetchTask === task) state.prefetchTask = null;
+      if (slot !== 'prefetch' && state.renderTask === task) state.renderTask = null;
+    }
+    // Free the decoded page data: only the canvas stays.
+    page.cleanup();
+    return true;
+  }
+
+  function cancelRender() {
+    if (state.renderTask) {
+      try { state.renderTask.cancel(); } catch { /* ignore */ }
+      state.renderTask = null;
     }
   }
 
-  function renderVisible() {
-    const top = scrollEl.scrollTop - 900;
-    const bottom = scrollEl.scrollTop + scrollEl.clientHeight + 900;
-    for (const item of state.entries) {
-      const itemTop = item.wrapper.offsetTop;
-      const itemBottom = itemTop + item.wrapper.offsetHeight;
-      if (itemBottom >= top && itemTop <= bottom) renderPage(item);
+  function dropNeighbour() {
+    if (state.prefetchTask) {
+      try { state.prefetchTask.cancel(); } catch { /* ignore */ }
+      state.prefetchTask = null;
     }
+    state.neighbour = null;
   }
 
-  function currentPageFromScroll() {
-    const probe = scrollEl.scrollTop + 80;
-    let page = 1;
-    for (const item of state.entries) {
-      if (item.wrapper.offsetTop <= probe) page = item.num;
-      else break;
+  function prefetch(num) {
+    for (const key of [...state.prefetched.keys()]) {
+      if (key !== num) state.prefetched.delete(key);
     }
-    return page;
+    const next = num + 1;
+    if (next > state.numPages) return;
+    // One adjacent page only, rendered off-screen and thrown away as soon as the
+    // reader moves somewhere else.
+    const canvas = document.createElement('canvas');
+    canvas.className = 'pdf-canvas';
+    renderPageInto(canvas, next, { slot: 'prefetch' }).then((ok) => {
+      if (!ok || state.destroyed || state.page !== num) return;
+      state.neighbour = { num: next, canvas, zoom: state.zoom };
+    });
+  }
+
+  async function goToPage(num, { direction = 0 } = {}) {
+    const target = clamp(Math.round(num), 1, state.numPages);
+    if (target === state.page && state.canvas) {
+      updateBar();
+      return;
+    }
+    const dir = direction || (target > state.page ? 1 : -1);
+    state.page = target;
+    updateBar();
+    scheduleSave();
+    cancelRender();
+
+    const token = ++state.renderToken;
+    let incoming;
+    let reused = false;
+    let reusedZoom = 0;
+    if (state.neighbour && state.neighbour.num === target) {
+      incoming = state.neighbour.canvas;
+      reused = true;
+      reusedZoom = state.neighbour.zoom;
+      state.neighbour = null;
+    } else {
+      dropNeighbour();
+      incoming = document.createElement('canvas');
+      incoming.className = 'pdf-canvas';
+      const ok = await renderPageInto(incoming, target);
+      if (!ok || state.destroyed || token !== state.renderToken) return;
+    }
+
+    clampOffsets();
+    const outgoing = state.canvas;
+    if (!outgoing || !outgoing.isConnected) {
+      stageEl.replaceChildren(incoming);
+      state.canvas = incoming;
+      applyTransform();
+      prefetch(target);
+      return;
+    }
+
+    // Slide the new page in from the side it came from; the old one leaves at
+    // the same time, so there is never an empty frame between pages.
+    const shift = (dir > 0 ? 1 : -1) * (viewportEl.clientWidth / state.zoom);
+    incoming.style.left = `${shift}px`;
+    stageEl.appendChild(incoming);
+    void incoming.offsetWidth; // flush styles so the transition has a start
+    incoming.style.transition = `transform ${SLIDE_MS}ms ease-out`;
+    incoming.style.transform = `translateX(${-shift}px)`;
+    outgoing.style.transition = `transform ${SLIDE_MS}ms ease-out`;
+    outgoing.style.transform = `translateX(${-shift}px)`;
+    await wait(SLIDE_MS + 20);
+    if (state.destroyed) return;
+    outgoing.remove();
+    incoming.style.transition = 'none';
+    incoming.style.transform = '';
+    incoming.style.left = '0px';
+    state.canvas = incoming;
+    applyTransform();
+    prefetch(target);
+    if (reused && Math.abs(reusedZoom - state.zoom) > 0.01) scheduleSharpRender();
+  }
+
+  /** Re-render the current page at the resolution the new zoom level needs. */
+  async function rerenderSharp() {
+    if (state.destroyed || !state.canvas) return;
+    const token = ++state.renderToken;
+    const fresh = document.createElement('canvas');
+    fresh.className = 'pdf-canvas';
+    const ok = await renderPageInto(fresh, state.page);
+    if (!ok || state.destroyed || token !== state.renderToken) return;
+    const old = state.canvas;
+    stageEl.replaceChildren(fresh);
+    state.canvas = fresh;
+    old.remove();
+  }
+
+  function scheduleSharpRender() {
+    clearTimeout(state.settleTimer);
+    state.settleTimer = setTimeout(rerenderSharp, 240);
+  }
+
+  function updateBar() {
+    pageInput.value = String(state.page);
+    pageTotal.textContent = `/ ${state.numPages || '—'}`;
+    zoomLabel.textContent = `${Math.round(state.zoom * 100)}%`;
   }
 
   function saveNow() {
-    const page = currentPageFromScroll();
-    const item = state.entries[page - 1];
-    let offsetRatio = 0;
-    if (item && item.wrapper.offsetHeight) {
-      offsetRatio = Math.min(Math.max((scrollEl.scrollTop - item.wrapper.offsetTop) / item.wrapper.offsetHeight, 0), 1);
+    if (state.destroyed || !state.numPages) return;
+    const progress = state.numPages > 1 ? (state.page - 1) / (state.numPages - 1) : 1;
+    savePosition(
+      {
+        page: state.page,
+        zoom: Number(state.zoom.toFixed(3)),
+        lastZoom: Number(state.lastZoom.toFixed(3)),
+        numPages: state.numPages,
+      },
+      clamp(progress, 0, 1),
+    );
+  }
+
+  function scheduleSave() {
+    clearTimeout(state.saveTimer);
+    state.saveTimer = setTimeout(saveNow, 500);
+  }
+
+  // ---------- gestures ----------
+
+  const pointers = new Map();
+  let gesture = null;
+  let lastTap = { time: 0, x: 0, y: 0 };
+
+  function localPoint(event) {
+    const rect = viewportEl.getBoundingClientRect();
+    return { x: event.clientX - rect.left, y: event.clientY - rect.top };
+  }
+
+  function zoomAt(newZoom, sx, sy) {
+    const z0 = state.zoom;
+    const stageX = (sx - state.tx) / z0;
+    const stageY = (sy - state.ty) / z0;
+    state.zoom = clamp(newZoom, MIN_ZOOM, MAX_ZOOM);
+    state.tx = sx - state.zoom * stageX;
+    state.ty = sy - state.zoom * stageY;
+    clampOffsets();
+    applyTransform(true);
+  }
+
+  /** Called when a zoom gesture (pinch, double tap, buttons, wheel) ends. */
+  function finishZoom() {
+    if (state.zoom <= MIN_ZOOM + 0.01) state.zoom = MIN_ZOOM;
+    if (state.zoom > MIN_ZOOM + 0.01) state.lastZoom = Number(state.zoom.toFixed(3));
+    clampOffsets();
+    applyTransform(true);
+    updateBar();
+    scheduleSharpRender();
+    scheduleSave();
+  }
+
+  function toggleZoomAt(x, y) {
+    const atRemembered = Math.abs(state.zoom - state.lastZoom) < 0.02;
+    zoomAt(atRemembered ? MIN_ZOOM : state.lastZoom, x, y);
+    finishZoom();
+  }
+
+  function handleTap(x, y) {
+    const now = performance.now();
+    if (now - lastTap.time < DOUBLE_TAP_MS && Math.hypot(x - lastTap.x, y - lastTap.y) < DOUBLE_TAP_PX) {
+      lastTap = { time: 0, x: 0, y: 0 };
+      toggleZoomAt(x, y);
+      return;
     }
-    const progress = Math.min(Math.max((page - 1 + offsetRatio) / doc.numPages, 0), 1);
-    savePosition({ page, offsetRatio: Number(offsetRatio.toFixed(3)), numPages: doc.numPages }, progress);
+    lastTap = { time: now, x, y };
   }
 
-  function goToPage(num) {
-    const target = Math.min(Math.max(Math.round(num), 1), doc.numPages);
-    const item = state.entries[target - 1];
-    if (!item) return;
-    scrollEl.scrollTop = item.wrapper.offsetTop;
-    pageInput.value = String(target);
-    state.currentPage = target;
-    requestAnimationFrame(() => renderVisible());
+  function snapBack() {
+    if (state.zoom <= MIN_ZOOM + 0.01) state.zoom = MIN_ZOOM;
+    clampOffsets();
+    applyTransform(true);
   }
 
-  scrollEl.addEventListener(
-    'scroll',
-    () => {
-      const page = currentPageFromScroll();
-      if (page !== state.currentPage) {
-        state.currentPage = page;
-        pageInput.value = String(page);
+  function flip(dir) {
+    const target = state.page + dir;
+    if (target < 1 || target > state.numPages) {
+      snapBack();
+      return;
+    }
+    goToPage(target, { direction: dir });
+  }
+
+  viewportEl.addEventListener(
+    'pointerdown',
+    (event) => {
+      if (state.destroyed) return;
+      if (event.pointerType === 'mouse' && event.button !== 0) return;
+      try { viewportEl.setPointerCapture(event.pointerId); } catch { /* ignore */ }
+      const p = localPoint(event);
+      pointers.set(event.pointerId, { x: p.x, y: p.y, startX: p.x, startY: p.y });
+
+      if (pointers.size === 1) {
+        gesture = {
+          kind: state.zoom > MIN_ZOOM + 0.01 ? 'pan' : 'swipe',
+          startX: p.x,
+          startY: p.y,
+          startTx: state.tx,
+          startTy: state.ty,
+          startZoom: state.zoom,
+          overscroll: 0,
+          moved: false,
+        };
+      } else if (pointers.size === 2) {
+        const [a, b] = [...pointers.values()];
+        const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+        gesture = {
+          kind: 'pinch',
+          startDist: Math.hypot(a.x - b.x, a.y - b.y) || 1,
+          startZoom: state.zoom,
+          anchor: { x: (mid.x - state.tx) / state.zoom, y: (mid.y - state.ty) / state.zoom },
+          moved: true,
+          overscroll: 0,
+        };
+        lastTap = { time: 0, x: 0, y: 0 };
       }
-      clearTimeout(state.scrollTimer);
-      state.scrollTimer = setTimeout(saveNow, 700);
     },
-    { passive: true },
+    { passive: false },
   );
+
+  viewportEl.addEventListener(
+    'pointermove',
+    (event) => {
+      const rec = pointers.get(event.pointerId);
+      if (!rec || !gesture) return;
+      const p = localPoint(event);
+      rec.x = p.x;
+      rec.y = p.y;
+      if (Math.hypot(p.x - rec.startX, p.y - rec.startY) > 8) gesture.moved = true;
+
+      if (gesture.kind === 'pinch' && pointers.size >= 2) {
+        const [a, b] = [...pointers.values()];
+        const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+        const dist = Math.hypot(a.x - b.x, a.y - b.y) || 1;
+        const nextZoom = clamp(gesture.startZoom * (dist / gesture.startDist), MIN_ZOOM, MAX_ZOOM);
+        state.zoom = nextZoom;
+        // Keep the point under the fingers pinned while zooming.
+        state.tx = mid.x - nextZoom * gesture.anchor.x;
+        state.ty = mid.y - nextZoom * gesture.anchor.y;
+        clampOffsets();
+        applyTransform();
+        zoomLabel.textContent = `${Math.round(state.zoom * 100)}%`;
+        return;
+      }
+
+      if (gesture.kind === 'pan') {
+        const rawX = gesture.startTx + (p.x - gesture.startX);
+        const clampedX = clampPanX(rawX);
+        gesture.overscroll = rawX - clampedX;
+        state.tx = clampedX;
+        state.ty = clampPanY(gesture.startTy + (p.y - gesture.startY));
+        applyTransform();
+        return;
+      }
+
+      if (gesture.kind === 'swipe') {
+        const dx = p.x - gesture.startX;
+        const dy = p.y - gesture.startY;
+        if (Math.abs(dx) > Math.abs(dy)) {
+          const atStart = state.page <= 1 && dx > 0;
+          const atEnd = state.page >= state.numPages && dx < 0;
+          state.tx = gesture.startTx + dx * (atStart || atEnd ? 0.25 : 0.85);
+          applyTransform();
+        }
+      }
+    },
+    { passive: false },
+  );
+
+  function endPointer(event, cancelled) {
+    const rec = pointers.get(event.pointerId);
+    if (!rec) return;
+    pointers.delete(event.pointerId);
+    try { viewportEl.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
+    if (!gesture) return;
+
+    if (gesture.kind === 'pinch') {
+      if (pointers.size >= 2) return;
+      if (pointers.size === 1) {
+        gesture = null; // wait until every finger is up before reading a tap
+        return;
+      }
+      gesture = null;
+      finishZoom();
+      return;
+    }
+    if (pointers.size > 0) return;
+
+    const g = gesture;
+    gesture = null;
+    const p = localPoint(event);
+    const moved = g.moved && Math.hypot(p.x - g.startX, p.y - g.startY) > 10;
+
+    if (g.kind === 'swipe') {
+      const dx = p.x - g.startX;
+      const dy = p.y - g.startY;
+      if (!moved) {
+        if (!cancelled) handleTap(g.startX, g.startY);
+        snapBack();
+        return;
+      }
+      if (Math.abs(dx) >= SWIPE_MIN_PX && Math.abs(dx) > Math.abs(dy) * 1.2) {
+        flip(dx < 0 ? 1 : -1);
+      } else {
+        snapBack();
+      }
+      return;
+    }
+
+    // Panning at zoom > 1: dragging past the page edge turns the page and
+    // keeps the current zoom level.
+    if (!moved) {
+      if (!cancelled) handleTap(g.startX, g.startY);
+      finishZoom();
+      return;
+    }
+    if (g.overscroll < -EDGE_OVERSHOOT_PX) {
+      flip(1);
+      return;
+    }
+    if (g.overscroll > EDGE_OVERSHOOT_PX) {
+      flip(-1);
+      return;
+    }
+    finishZoom();
+  }
+
+  const onPointerUp = (event) => endPointer(event, false);
+  const onPointerCancel = (event) => endPointer(event, true);
+  viewportEl.addEventListener('pointerup', onPointerUp);
+  viewportEl.addEventListener('pointercancel', onPointerCancel);
+  viewportEl.addEventListener('dblclick', (event) => event.preventDefault());
+  viewportEl.addEventListener('contextmenu', (event) => event.preventDefault());
+
+  // Desktop: wheel turns pages, ctrl+wheel zooms.
+  const onWheel = (event) => {
+    if (state.destroyed) return;
+    event.preventDefault();
+    const p = localPoint(event);
+    if (event.ctrlKey || event.metaKey) {
+      const factor = Math.exp(-event.deltaY * 0.0025);
+      zoomAt(state.zoom * factor, p.x, p.y);
+      finishZoom();
+      return;
+    }
+    state.wheelAccum += event.deltaY;
+    clearTimeout(state.wheelTimer);
+    state.wheelTimer = setTimeout(() => {
+      const delta = state.wheelAccum;
+      state.wheelAccum = 0;
+      if (Math.abs(delta) < 10) return;
+      flip(delta > 0 ? 1 : -1);
+    }, 90);
+  };
+  viewportEl.addEventListener('wheel', onWheel, { passive: false });
+
+  // ---------- chrome ----------
 
   container.querySelector('.reader-bar').addEventListener('click', (event) => {
     const action = event.target.closest('button')?.dataset.act;
     if (!action) return;
-    if (action === 'prev') goToPage(state.currentPage - 1);
-    if (action === 'next') goToPage(state.currentPage + 1);
-    if (action === 'zoom-in') { state.zoom = Math.min(state.zoom * 1.2, MAX_ZOOM); applyLayout(); }
-    if (action === 'zoom-out') { state.zoom = Math.max(state.zoom / 1.2, MIN_ZOOM); applyLayout(); }
-    if (action === 'fit') { state.zoom = 1; applyLayout(); }
+    const cx = viewportEl.clientWidth / 2;
+    const cy = viewportEl.clientHeight / 2;
+    if (action === 'prev') flip(-1);
+    if (action === 'next') flip(1);
+    if (action === 'zoom-in') { zoomAt(state.zoom * 1.25, cx, cy); finishZoom(); }
+    if (action === 'zoom-out') { zoomAt(state.zoom / 1.25, cx, cy); finishZoom(); }
+    if (action === 'fit') { zoomAt(MIN_ZOOM, cx, cy); finishZoom(); }
   });
 
   pageInput.addEventListener('change', () => goToPage(Number(pageInput.value) || 1));
   pageInput.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter') { event.preventDefault(); goToPage(Number(pageInput.value) || 1); }
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      goToPage(Number(pageInput.value) || 1);
+    }
   });
 
   const onKey = (event) => {
     if (event.target.matches('input, textarea')) return;
-    if (event.key === 'ArrowRight' || event.key === 'PageDown') { event.preventDefault(); goToPage(state.currentPage + 1); }
-    if (event.key === 'ArrowLeft' || event.key === 'PageUp') { event.preventDefault(); goToPage(state.currentPage - 1); }
-    if (event.key === '+' || event.key === '=') { state.zoom = Math.min(state.zoom * 1.2, MAX_ZOOM); applyLayout(); }
-    if (event.key === '-') { state.zoom = Math.max(state.zoom / 1.2, MIN_ZOOM); applyLayout(); }
+    const cx = viewportEl.clientWidth / 2;
+    const cy = viewportEl.clientHeight / 2;
+    if (event.key === 'ArrowRight' || event.key === 'PageDown' || event.key === ' ') {
+      event.preventDefault();
+      flip(1);
+    }
+    if (event.key === 'ArrowLeft' || event.key === 'PageUp') {
+      event.preventDefault();
+      flip(-1);
+    }
+    if (event.key === '+' || event.key === '=') { zoomAt(state.zoom * 1.25, cx, cy); finishZoom(); }
+    if (event.key === '-' || event.key === '_') { zoomAt(state.zoom / 1.25, cx, cy); finishZoom(); }
+    if (event.key === '0') { zoomAt(MIN_ZOOM, cx, cy); finishZoom(); }
   };
   window.addEventListener('keydown', onKey);
 
-  let resizeTimer = null;
   const onResize = () => {
-    clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(() => {
-      const anchor = currentPageFromScroll();
-      applyLayout();
-      requestAnimationFrame(() => {
-        const item = state.entries[anchor - 1];
-        if (item) scrollEl.scrollTop = item.wrapper.offsetTop;
-      });
+    clearTimeout(state.resizeTimer);
+    state.resizeTimer = setTimeout(async () => {
+      if (state.destroyed) return;
+      await computeFit();
+      clampOffsets();
+      applyTransform();
+      rerenderSharp();
     }, 200);
   };
   window.addEventListener('resize', onResize);
@@ -229,28 +630,29 @@ export async function mount(container, { book, savePosition }) {
   const onUnload = () => saveNow();
   window.addEventListener('beforeunload', onUnload);
 
-  applyLayout();
-  // Restore the reading position once the page boxes have their final size.
-  requestAnimationFrame(() => {
-    const item = state.entries[startPage - 1];
-    if (item) {
-      const offsetRatio = Number(position.offsetRatio) || 0;
-      scrollEl.scrollTop = item.wrapper.offsetTop + offsetRatio * item.wrapper.offsetHeight;
-    }
-    renderVisible();
-    state.rendered = true;
-  });
+  await computeFit();
+  await goToPage(state.page);
+  if (state.destroyed) return () => {};
+  clampOffsets();
+  applyTransform();
+  updateBar();
+  loadingEl.hidden = true;
+  if (state.zoom > MIN_ZOOM + 0.01) scheduleSharpRender();
 
   return () => {
     state.destroyed = true;
     clearTimeout(state.saveTimer);
-    clearTimeout(state.scrollTimer);
-    clearTimeout(resizeTimer);
+    clearTimeout(state.settleTimer);
+    clearTimeout(state.resizeTimer);
+    clearTimeout(state.wheelTimer);
+    cancelRender();
     window.removeEventListener('keydown', onKey);
     window.removeEventListener('resize', onResize);
     window.removeEventListener('beforeunload', onUnload);
-    observer.disconnect();
-    try { doc.destroy(); } catch { /* ignore */ }
+    viewportEl.removeEventListener('wheel', onWheel);
+    dropNeighbour();
+    state.prefetched.clear();
+    try { state.doc.destroy(); } catch { /* ignore */ }
   };
 }
 
