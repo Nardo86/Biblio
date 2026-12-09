@@ -134,14 +134,19 @@ function updateFacetSelects() {
   sortEl.value = state.sort;
 }
 
+function bookLabel(book) {
+  // The grid shows the short title; the detail page shows the full one.
+  return book.titleShort || book.title || 'Senza titolo';
+}
+
 function bookCard(book) {
   const subtitle = bookSubtitle(book);
   return `<a class="card" href="#/book/${book.id}">
     <div class="cover-wrap">
-      <img src="${book.coverUrl}" alt="Copertina di ${esc(book.title)}" loading="lazy">
+      <img src="${book.coverUrl}" alt="Copertina di ${esc(bookLabel(book))}" loading="lazy">
       <span class="badge">${esc(book.format)}</span>
     </div>
-    <div class="title">${esc(book.title || 'Senza titolo')}</div>
+    <div class="title">${esc(bookLabel(book))}</div>
     ${subtitle ? `<div class="author">${esc(subtitle)}</div>` : ''}
     ${book.missing ? '<div class="missing">File non trovato su disco</div>' : ''}
   </a>`;
@@ -150,7 +155,7 @@ function bookCard(book) {
 function bookRow(book) {
   return `<a class="row" href="#/book/${book.id}">
     <img src="${book.coverUrl}" alt="" loading="lazy">
-    <div class="t">${esc(book.title || 'Senza titolo')}${book.missing ? ' <span class="missing">(mancante)</span>' : ''}</div>
+    <div class="t">${esc(bookLabel(book))}${book.missing ? ' <span class="missing">(mancante)</span>' : ''}</div>
     <div class="a">${esc(book.author || '—')}</div>
     <div class="y">${esc(book.year || '')}</div>
     <div class="f">${esc(book.format)}</div>
@@ -181,7 +186,7 @@ async function renderLibrary() {
             const percent = b.progress ? ` · ${Math.round(b.progress * 100)}%` : '';
             return `<a class="continue-card" href="#/read/${b.id}">
               <img src="${b.coverUrl}" alt="">
-              <div><div class="t">${esc(b.title)}</div><div class="p">${esc(label + percent)}</div></div>
+              <div><div class="t">${esc(bookLabel(b))}</div><div class="p">${esc(label + percent)}</div></div>
             </a>`;
           }).join('')}
         </div>
@@ -219,6 +224,9 @@ async function renderDetail(id) {
   const book = await api(`/api/books/${id}`);
   const positionLabel = readingLabel(book);
   const readHref = `#/read/${book.id}`;
+  // The original, uncleaned values stay visible when the cleanup changed them.
+  const rawTitle = book.titleRaw && book.titleRaw !== book.title ? book.titleRaw : null;
+  const rawAuthor = book.authorRaw && book.authorRaw !== book.author ? book.authorRaw : null;
 
   viewEl.innerHTML = `
     <div class="section-title"><a class="btn" href="#/">← Libreria</a></div>
@@ -245,6 +253,8 @@ async function renderDetail(id) {
           <dt>Dimensione</dt><dd>${formatBytes(book.size)}</dd>
           <dt>Aggiunto</dt><dd>${formatDate(book.addedAt)}</dd>
           <dt>Copertina</dt><dd>${book.coverUrl.includes('?') ? (book.coverFile || 'generata') : '—'}</dd>
+          ${rawTitle ? `<dt>Titolo originale</dt><dd>${esc(rawTitle)}</dd>` : ''}
+          ${rawAuthor ? `<dt>Autore originale</dt><dd>${esc(rawAuthor)}</dd>` : ''}
         </dl>
         ${book.description ? `<div class="desc-title">Descrizione</div><div class="description">${esc(book.description)}</div>` : '<p class="meta">Nessuna descrizione disponibile.</p>'}
 

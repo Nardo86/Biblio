@@ -5,6 +5,8 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { loadConfig } from './config.js';
 import { openDatabase, getMeta } from './db.js';
+import { runCleanBackfill } from './backfill.js';
+import { shortTitle } from './metadata/clean.js';
 import { ScanManager } from './scanner.js';
 import { placeholderSvg } from './covers.js';
 import { getEpubChapters, getEpubChapter, getEpubAsset } from './metadata/epub.js';
@@ -13,6 +15,10 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const config = loadConfig(ROOT);
 const db = openDatabase(config.dbPath);
 fs.mkdirSync(config.coversDir, { recursive: true });
+
+// Rows written by an older release keep their dirty titles: the incremental
+// scan would skip them, so they are re-cleaned once here.
+runCleanBackfill(db);
 
 const scanner = new ScanManager({ db, config });
 const app = express();
@@ -34,7 +40,10 @@ function serializeBook(row, positionRow) {
   return {
     id: row.id,
     title: row.title,
+    titleShort: row.title_short || row.title,
+    titleRaw: row.title_raw || null,
     author: row.author,
+    authorRaw: row.author_raw || null,
     year: row.year,
     format: row.format,
     language: row.language,
@@ -196,6 +205,11 @@ app.patch('/api/books/:id', (req, res) => {
     const value = raw === null || raw === '' ? null : String(raw).trim() || null;
     sets.push(`${field} = @${field}, ${flagColumn} = 1`);
     params[field] = value;
+    // The grid keeps showing a short label, derived from the manual title.
+    if (field === 'title') {
+      sets.push('title_short = @title_short');
+      params.title_short = shortTitle(value);
+    }
   }
   if (!sets.length) return res.status(400).json({ error: 'Nessun campo da aggiornare' });
 
@@ -214,7 +228,7 @@ app.get('/api/books/:id/cover', (req, res) => {
     }
   }
   res.set('Cache-Control', 'public, max-age=3600');
-  res.type('image/svg+xml').send(placeholderSvg({ title: row.title, author: row.author }));
+  res.type('image/svg+xml').send(placeholderSvg({ title: row.title_short || row.title, author: row.author }));
 });
 
 app.get('/api/books/:id/file', (req, res) => {
