@@ -50,6 +50,9 @@ const titles = [
   ["Alice's adventures in Wonderland : and, Through the looking-glass ...",
     "Alice's adventures in Wonderland: and, Through the looking-glass"],
   ['Title , subtitle', 'Title, subtitle'],
+  ['The Story of My Life / With her letters (1887-1901) and a supplementary account of her education',
+    'The Story of My Life'],
+  ['Dante / Inferno', 'Dante / Inferno'],
   ['***', null],
   ['', null],
 ];

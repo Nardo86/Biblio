@@ -9,6 +9,13 @@ import { runCleanBackfill } from './backfill.js';
 import { shortTitle } from './metadata/clean.js';
 import { ScanManager } from './scanner.js';
 import { placeholderSvg } from './covers.js';
+import {
+  compositeFileName,
+  getBreadcrumb,
+  getFolder,
+  renderFolderCover,
+  runFolderBackfill,
+} from './folders.js';
 import { getEpubChapters, getEpubChapter, getEpubAsset } from './metadata/epub.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -19,6 +26,9 @@ fs.mkdirSync(config.coversDir, { recursive: true });
 // Rows written by an older release keep their dirty titles: the incremental
 // scan would skip them, so they are re-cleaned once here.
 runCleanBackfill(db);
+// Databases from before the folder tree have no dir_rel: fill it and build
+// the tree once, so the first page is right without waiting for a scan.
+runFolderBackfill(db);
 
 const scanner = new ScanManager({ db, config });
 const app = express();
@@ -81,6 +91,50 @@ function safeJoinInside(baseDir, relative) {
   const resolved = path.resolve(baseDir, relative);
   if (resolved !== baseDir && !resolved.startsWith(baseDir + path.sep)) return null;
   return resolved;
+}
+
+// Folder pages list their own books; the flat library view stays the place
+// where the whole collection is browsed.
+const FOLDER_BOOK_LIMIT = 200;
+const FOLDER_CHILD_LIMIT = 600;
+
+function folderCoverUrl(row) {
+  return `/api/folders/${row.id}/cover?v=${row.cover_sig || 'none'}`;
+}
+
+function serializeFolder(row) {
+  return {
+    id: row.id,
+    name: row.name,
+    relPath: row.rel_path,
+    libraryRoot: row.library_root,
+    depth: row.depth,
+    bookCount: row.book_count,
+    missingCount: row.missing_count,
+    directCount: row.direct_count,
+    coverUrl: folderCoverUrl(row),
+  };
+}
+
+function booksInFolder(folderId, limit = FOLDER_BOOK_LIMIT) {
+  const rows = db
+    .prepare(`SELECT b.*, p.position AS position_json, p.progress AS position_progress
+      FROM books b LEFT JOIN reading_positions p ON p.book_id = b.id
+      WHERE b.folder_id = ?
+      ORDER BY b.missing ASC, LOWER(IFNULL(b.title, '')) ASC
+      LIMIT ?`)
+    .all(folderId, limit);
+  return rows.map((row) =>
+    serializeBook(row, row.position_json ? { position: row.position_json, progress: row.position_progress } : null),
+  );
+}
+
+function childFolders(folderId) {
+  return db
+    .prepare(`SELECT * FROM folders WHERE parent_id = ?
+      ORDER BY LOWER(name) ASC LIMIT ?`)
+    .all(folderId, FOLDER_CHILD_LIMIT)
+    .map(serializeFolder);
 }
 
 function likeEscape(value) {
@@ -161,6 +215,92 @@ app.get('/api/facets', (req, res) => {
     .all();
   const total = db.prepare('SELECT COUNT(*) AS n FROM books WHERE missing = 0').get().n;
   res.json({ authors, formats, total });
+});
+
+// ---------- folders ----------
+
+app.get('/api/folders/home', (req, res) => {
+  const roots = db
+    .prepare("SELECT * FROM folders WHERE rel_path = '' ORDER BY LOWER(name) ASC")
+    .all();
+  const countChildren = db.prepare('SELECT COUNT(*) AS n FROM folders WHERE parent_id = ?');
+  res.json({
+    roots: roots.map((root) => ({
+      ...serializeFolder(root),
+      folderCount: countChildren.get(root.id).n,
+      folders: childFolders(root.id),
+      books: booksInFolder(root.id),
+    })),
+    libraryPaths: config.libraryPaths,
+  });
+});
+
+app.get('/api/folders/:id', (req, res) => {
+  const folder = getFolder(db, req.params.id);
+  if (!folder) return res.status(404).json({ error: 'Cartella non trovata' });
+  const countChildren = db.prepare('SELECT COUNT(*) AS n FROM folders WHERE parent_id = ?').get(folder.id).n;
+  res.json({
+    folder: serializeFolder(folder),
+    breadcrumb: getBreadcrumb(db, folder).map((row) => ({ id: row.id, name: row.name, relPath: row.rel_path })),
+    folderCount: countChildren,
+    folders: childFolders(folder.id),
+    books: booksInFolder(folder.id),
+  });
+});
+
+// One composite image per folder content version: the file name carries the
+// signature, so a changed folder is rendered once and then served from disk.
+const folderCoverJobs = new Map();
+
+function buildFolderCover(folder, name, filePath) {
+  if (folderCoverJobs.has(name)) return folderCoverJobs.get(name);
+  const job = (async () => {
+    let ids = [];
+    try {
+      ids = JSON.parse(folder.cover_books || '[]');
+    } catch {
+      ids = [];
+    }
+    if (!ids.length) return;
+    const lookup = db.prepare('SELECT id, cover_file FROM books WHERE id = ?');
+    const books = ids.map((id) => lookup.get(id)).filter(Boolean);
+    const jpeg = await renderFolderCover({ coversDir: config.coversDir, books });
+    if (!jpeg) return;
+    fs.mkdirSync(config.coversDir, { recursive: true });
+    fs.writeFileSync(filePath, jpeg);
+    db.prepare('UPDATE folders SET cover_file = ? WHERE id = ?').run(name, folder.id);
+    if (folder.cover_file && folder.cover_file !== name) {
+      try {
+        fs.rmSync(path.join(config.coversDir, folder.cover_file), { force: true });
+      } catch { /* ignore */ }
+    }
+  })().finally(() => folderCoverJobs.delete(name));
+  folderCoverJobs.set(name, job);
+  return job;
+}
+
+app.get('/api/folders/:id/cover', async (req, res) => {
+  const folder = getFolder(db, req.params.id);
+  if (!folder) return res.status(404).send('Not found');
+  const name = compositeFileName(folder);
+  if (!name) {
+    res.set('Cache-Control', 'public, max-age=3600');
+    return res.type('image/svg+xml').send(placeholderSvg({ title: folder.name }));
+  }
+  const filePath = path.join(config.coversDir, name);
+  if (!fs.existsSync(filePath)) {
+    try {
+      await buildFolderCover(folder, name, filePath);
+    } catch (err) {
+      console.warn(`[folders] cannot build the cover of ${folder.rel_path || folder.library_root}: ${err.message}`);
+    }
+  }
+  if (fs.existsSync(filePath)) {
+    res.set('Cache-Control', 'public, max-age=86400');
+    return res.sendFile(filePath);
+  }
+  res.set('Cache-Control', 'public, max-age=3600');
+  return res.type('image/svg+xml').send(placeholderSvg({ title: folder.name }));
 });
 
 app.get('/api/continue', (req, res) => {
