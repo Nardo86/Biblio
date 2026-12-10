@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { readEpubMetadata, firstChapterText } from './metadata/epub.js';
+import { cleanTitle, cleanAuthor, shortTitle } from './metadata/clean.js';
 import { coverKeyFor, coverPathFor, normalizeImage, renderTextCover, writeCoverFile } from './covers.js';
 import { inspectPdfInChild } from './pdf-cover.js';
 
@@ -78,13 +79,29 @@ function walkDirectory(root) {
   return files;
 }
 
+/**
+ * Dirty metadata is the normal case (torrent PDFs, hand-made EPUBs). Keep the
+ * strings exactly as extracted in *_raw, and store the cleaned title/author
+ * plus the short title the grid shows.
+ */
+function applyCleanMetadata(meta) {
+  meta.titleRaw = meta.title || null;
+  meta.authorRaw = meta.author || null;
+  meta.title = cleanTitle(meta.titleRaw);
+  meta.titleShort = shortTitle(meta.title);
+  meta.author = cleanAuthor(meta.authorRaw);
+  return meta;
+}
+
 const UPSERT_SQL = `
 INSERT INTO books (
-  path, rel_path, library_root, format, title, author, year, language, description,
+  path, rel_path, library_root, format, title, title_short, title_raw, author, author_raw,
+  year, language, description,
   publisher, page_count, cover_file, cover_source, size, mtime, missing, scan_error,
   added_at, updated_at
 ) VALUES (
-  @path, @rel_path, @library_root, @format, @title, @author, @year, @language, @description,
+  @path, @rel_path, @library_root, @format, @title, @title_short, @title_raw, @author, @author_raw,
+  @year, @language, @description,
   @publisher, @page_count, @cover_file, @cover_source, @size, @mtime, 0, @scan_error,
   @now, @now
 )
@@ -93,7 +110,10 @@ ON CONFLICT(path) DO UPDATE SET
   library_root = excluded.library_root,
   format = excluded.format,
   title = CASE WHEN books.edited_title = 1 THEN books.title ELSE excluded.title END,
+  title_short = CASE WHEN books.edited_title = 1 THEN books.title_short ELSE excluded.title_short END,
+  title_raw = CASE WHEN books.edited_title = 1 THEN books.title_raw ELSE excluded.title_raw END,
   author = CASE WHEN books.edited_author = 1 THEN books.author ELSE excluded.author END,
+  author_raw = CASE WHEN books.edited_author = 1 THEN books.author_raw ELSE excluded.author_raw END,
   year = CASE WHEN books.edited_year = 1 THEN books.year ELSE excluded.year END,
   description = CASE WHEN books.edited_description = 1 THEN books.description ELSE excluded.description END,
   language = excluded.language,
@@ -201,7 +221,10 @@ export class ScanManager {
             library_root: file.root,
             format: file.format,
             title: result.title,
+            title_short: result.titleShort,
+            title_raw: result.titleRaw,
             author: result.author,
+            author_raw: result.authorRaw,
             year: result.year,
             language: result.language,
             description: result.description,
@@ -223,13 +246,17 @@ export class ScanManager {
           this.state.lastError = `${file.relPath}: ${err.message}`;
           console.warn(`[scan] failed on ${file.path}: ${err.message}`);
           try {
+            const fallbackTitle = titleFromFilename(file.path);
             upsert.run({
               path: file.path,
               rel_path: file.relPath,
               library_root: file.root,
               format: file.format,
-              title: titleFromFilename(file.path),
+              title: cleanTitle(fallbackTitle),
+              title_short: shortTitle(cleanTitle(fallbackTitle)),
+              title_raw: fallbackTitle,
               author: null,
+              author_raw: null,
               year: null,
               language: null,
               description: null,
@@ -285,7 +312,8 @@ export class ScanManager {
 
   async processFile(file, existing) {
     const meta = {
-      title: null, author: null, year: null, language: null, description: null,
+      title: null, titleShort: null, titleRaw: null, author: null, authorRaw: null,
+      year: null, language: null, description: null,
       publisher: null, pageCount: null, coverFile: null, coverSource: null, error: null,
     };
 
@@ -312,7 +340,7 @@ export class ScanManager {
         console.warn(`[scan] pdf error on ${file.path}: ${err.message}`);
       }
       if (!meta.title) meta.title = titleFromFilename(file.path);
-      return meta;
+      return applyCleanMetadata(meta);
     }
 
     let parsed = null;
@@ -334,9 +362,10 @@ export class ScanManager {
       meta.pageCount = parsed.pageCount || null;
     }
     if (!meta.title) meta.title = titleFromFilename(file.path);
+    applyCleanMetadata(meta);
 
     try {
-      const cover = await this.buildCover(file, parsed);
+      const cover = await this.buildCover(file, parsed, meta);
       meta.coverFile = cover.file;
       meta.coverSource = cover.source;
     } catch (err) {
@@ -352,7 +381,7 @@ export class ScanManager {
     return { metadata: epub.metadata, coverData: epub.coverData };
   }
 
-  async buildCover(file, parsed) {
+  async buildCover(file, parsed, meta = {}) {
     const key = coverKeyFor(file.path);
     if (file.format === 'epub' && parsed && parsed.coverData) {
       try {
@@ -367,8 +396,9 @@ export class ScanManager {
       return { file: null, source: null };
     }
     // EPUB without a usable cover image: draw the first content page as text.
-    const title = (parsed && parsed.metadata && parsed.metadata.title) || titleFromFilename(file.path);
-    const author = parsed && parsed.metadata ? parsed.metadata.author : null;
+    // The grid label (short title) is what fits on a cover.
+    const title = meta.titleShort || meta.title || titleFromFilename(file.path);
+    const author = meta.author || (parsed && parsed.metadata ? parsed.metadata.author : null);
     let text = '';
     try {
       text = firstChapterText(file.path).text;

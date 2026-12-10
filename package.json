@@ -11,7 +11,8 @@
     "start": "node server/index.js",
     "vendor": "node tools/vendor.mjs",
     "samples": "node tools/make-samples.mjs",
-    "smoke": "node tools/smoke-test.mjs"
+    "smoke": "node tools/smoke-test.mjs",
+    "test:clean": "node tools/clean-test.mjs"
   },
   "dependencies": {
     "@napi-rs/canvas": "0.1.80",

@@ -11,7 +11,10 @@ CREATE TABLE IF NOT EXISTS books (
   library_root TEXT,
   format TEXT NOT NULL,
   title TEXT,
+  title_short TEXT,
+  title_raw TEXT,
   author TEXT,
+  author_raw TEXT,
   year TEXT,
   language TEXT,
   description TEXT,
@@ -48,6 +51,24 @@ CREATE TABLE IF NOT EXISTS meta (
 `;
 
 /**
+ * Columns added after the first release. CREATE TABLE IF NOT EXISTS does not
+ * touch an existing database, so older ones get them with ALTER TABLE.
+ */
+const EXTRA_COLUMNS = [
+  ['title_short', 'TEXT'],
+  ['title_raw', 'TEXT'],
+  ['author_raw', 'TEXT'],
+];
+
+function ensureColumns(db) {
+  const existing = new Set(db.prepare('PRAGMA table_info(books)').all().map((column) => column.name));
+  for (const [name, type] of EXTRA_COLUMNS) {
+    if (existing.has(name)) continue;
+    db.exec(`ALTER TABLE books ADD COLUMN ${name} ${type}`);
+  }
+}
+
+/**
  * WAL needs shared-memory mmap on the database file. Some filesystems
  * (virtiofs, some network shares) refuse it, so probe on a throwaway file
  * before deciding the journal mode for the real database.
@@ -79,6 +100,7 @@ export function openDatabase(dbPath) {
   db.pragma(wal ? 'journal_mode = WAL' : 'journal_mode = DELETE');
   if (wal) db.pragma('synchronous = NORMAL');
   db.exec(SCHEMA);
+  ensureColumns(db);
   return db;
 }
 
