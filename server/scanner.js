@@ -7,6 +7,7 @@ import { readEpubMetadata, firstChapterText } from './metadata/epub.js';
 import { cleanTitle, cleanAuthor, shortTitle } from './metadata/clean.js';
 import { coverKeyFor, coverPathFor, normalizeImage, renderTextCover, writeCoverFile } from './covers.js';
 import { inspectPdfInChild } from './pdf-cover.js';
+import { rebuildFolders, relDirOf } from './folders.js';
 
 const SUPPORTED = new Set(['.epub', '.pdf']);
 const SKIP_DIRS = new Set(['.git', 'node_modules', '__MACOSX', '.Trash', '.Trashes', '@eaDir', '$RECYCLE.BIN']);
@@ -95,18 +96,19 @@ function applyCleanMetadata(meta) {
 
 const UPSERT_SQL = `
 INSERT INTO books (
-  path, rel_path, library_root, format, title, title_short, title_raw, author, author_raw,
+  path, rel_path, dir_rel, library_root, format, title, title_short, title_raw, author, author_raw,
   year, language, description,
   publisher, page_count, cover_file, cover_source, size, mtime, missing, scan_error,
   added_at, updated_at
 ) VALUES (
-  @path, @rel_path, @library_root, @format, @title, @title_short, @title_raw, @author, @author_raw,
+  @path, @rel_path, @dir_rel, @library_root, @format, @title, @title_short, @title_raw, @author, @author_raw,
   @year, @language, @description,
   @publisher, @page_count, @cover_file, @cover_source, @size, @mtime, 0, @scan_error,
   @now, @now
 )
 ON CONFLICT(path) DO UPDATE SET
   rel_path = excluded.rel_path,
+  dir_rel = excluded.dir_rel,
   library_root = excluded.library_root,
   format = excluded.format,
   title = CASE WHEN books.edited_title = 1 THEN books.title ELSE excluded.title END,
@@ -218,6 +220,7 @@ export class ScanManager {
           upsert.run({
             path: file.path,
             rel_path: file.relPath,
+            dir_rel: relDirOf(file.relPath),
             library_root: file.root,
             format: file.format,
             title: result.title,
@@ -250,6 +253,7 @@ export class ScanManager {
             upsert.run({
               path: file.path,
               rel_path: file.relPath,
+              dir_rel: relDirOf(file.relPath),
               library_root: file.root,
               format: file.format,
               title: cleanTitle(fallbackTitle),
@@ -286,6 +290,11 @@ export class ScanManager {
         markMissing.run(Date.now(), row.id);
         this.state.missing += 1;
       }
+
+      // The folder tree is derived from the rows above: rebuild it once here,
+      // never per request.
+      const { folders } = rebuildFolders(this.db);
+      this.state.folders = folders;
     } catch (err) {
       this.state.lastError = err.message;
       console.error('[scan] fatal error:', err);

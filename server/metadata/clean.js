@@ -38,6 +38,9 @@ const SUBTITLE_SPLIT = /\s*[:;]\s+|\s+[–—|]\s+|\s+\/\s+|\s+-{2,}\s+|\s+-\s+/
 // always cut, however short it is.
 const ALTERNATIVE_TITLE = /^(?:or|ovvero|ossia|overo|aka|a\.k\.a\.)\b[\s,]/i;
 
+// "Title / subtitle" is as common as "Title: subtitle" in exported metadata.
+const SLASH_SUBTITLE = /\s+\/\s+/;
+
 function squash(value) {
   return String(value).replace(/[\u00a0\u2007\u202f\u200b\ufeff]/g, ' ').replace(/\s+/g, ' ').trim();
 }
@@ -81,6 +84,26 @@ function toTitleCase(value, smallWords) {
 // ---------- titles ----------
 
 /**
+ * "The Story of My Life / With her letters (1887-1901) and a supplementary
+ * account of her education..." -> "The Story of My Life".
+ *
+ * A long title whose tail after " / " is a real subtitle is cut at the
+ * separator, with the same thresholds shortTitle() uses. Short titles and
+ * short tails ("Dante / Inferno") are left alone, and the raw title is kept
+ * in title_raw either way.
+ */
+function cutSlashSubtitle(value) {
+  if (value.length <= SUBTITLE_CUT_MIN_FULL) return value;
+  const match = SLASH_SUBTITLE.exec(value);
+  if (!match) return value;
+  const head = value.slice(0, match.index).trim();
+  const tail = value.slice(match.index + match[0].length).trim();
+  if (head.length < 6 || !tail) return value;
+  if (tail.length < SUBTITLE_CUT_MIN_TAIL && !ALTERNATIVE_TITLE.test(tail)) return value;
+  return head;
+}
+
+/**
  * Normalises a raw title: whitespace, stray markup, leading/trailing
  * punctuation and ALL-CAPS titles. Returns null for an empty result.
  */
@@ -100,6 +123,7 @@ export function cleanTitle(raw) {
     value = value.replace(/[\s.,;:/\-–—_=*#|·•…]+$/u, '');
   }
 
+  value = cutSlashSubtitle(squash(value));
   value = squash(value);
   return value || null;
 }

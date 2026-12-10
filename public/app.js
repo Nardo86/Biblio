@@ -6,6 +6,7 @@ const state = {
   author: '',
   sort: 'title',
   facets: null,
+  libraryPaths: [],
   scanPoll: null,
   readerCleanup: null,
 };
@@ -93,9 +94,10 @@ function readingLabel(book) {
 
 function parseRoute() {
   const hash = location.hash.replace(/^#/, '') || '/';
-  const match = hash.match(/^\/(book|read)\/(\d+)/);
+  const match = hash.match(/^\/(book|read|folder)\/(\d+)/);
   if (match) return { name: match[1], id: Number(match[2]) };
-  return { name: 'library' };
+  if (/^\/books\b/.test(hash)) return { name: 'books' };
+  return { name: 'home' };
 }
 
 async function route() {
@@ -108,7 +110,9 @@ async function route() {
   try {
     if (current.name === 'book') await renderDetail(current.id);
     else if (current.name === 'read') await renderReader(current.id);
-    else await renderLibrary();
+    else if (current.name === 'folder') await renderFolder(current.id);
+    else if (current.name === 'books') await renderFlat();
+    else await renderHome();
   } catch (err) {
     viewEl.innerHTML = `<div class="empty"><h3>Errore</h3><p>${esc(err.message)}</p></div>`;
   }
@@ -162,60 +166,233 @@ function bookRow(book) {
   </a>`;
 }
 
-async function renderLibrary() {
+function hasFilters() {
+  return Boolean(state.q || state.format || state.author);
+}
+
+function filterSummary() {
+  return [
+    state.q ? `ricerca “${esc(state.q)}”` : null,
+    state.format ? `formato ${state.format.toUpperCase()}` : null,
+    state.author ? `autore ${esc(state.author)}` : null,
+  ].filter(Boolean).join(' · ');
+}
+
+function bookCollection(books) {
+  return state.layout === 'grid'
+    ? `<div class="grid">${books.map(bookCard).join('')}</div>`
+    : `<div class="list">${books.map(bookRow).join('')}</div>`;
+}
+
+function emptyLibraryHtml() {
+  return `<div class="empty">
+      <h3>La libreria è vuota</h3>
+      <p>Controlla la variabile <code>LIBRARY_PATHS</code> e premi <strong>Scansiona</strong>.</p>
+    </div>`;
+}
+
+function plural(count, one, many) {
+  return `${count} ${count === 1 ? one : many}`;
+}
+
+function folderCard(folder) {
+  // A folder whose files disappeared from disk stays visible and says so.
+  const gone = folder.bookCount === 0 && folder.missingCount > 0;
+  const details = gone
+    ? `${plural(folder.missingCount, 'file non trovato', 'file non trovati')}`
+    : `${plural(folder.bookCount, 'opera', 'opere')}${folder.missingCount ? ` · ${folder.missingCount} mancanti` : ''}`;
+  return `<a class="folder-card${gone ? ' gone' : ''}" href="#/folder/${folder.id}">
+    <div class="cover-wrap">
+      <img src="${folder.coverUrl}" alt="Copertina della cartella ${esc(folder.name)}" loading="lazy">
+      <span class="badge">${gone ? '—' : folder.bookCount}</span>
+    </div>
+    <div class="title">${esc(folder.name)}</div>
+    <div class="author">${esc(details)}</div>
+  </a>`;
+}
+
+function folderGrid(folders) {
+  return `<div class="folder-grid">${folders.map(folderCard).join('')}</div>`;
+}
+
+/**
+ * Breadcrumb of a folder: "Libreria / Salgari / Avventura". The first crumb
+ * is the library root; with a single library path it reads "Libreria".
+ */
+function breadcrumbHtml(crumbs) {
+  const items = [];
+  const single = state.libraryPaths.length <= 1;
+  crumbs.forEach((crumb, index) => {
+    const last = index === crumbs.length - 1;
+    const isRoot = index === 0;
+    const label = isRoot && single ? 'Libreria' : crumb.name;
+    const href = isRoot && single ? '#/' : `#/folder/${crumb.id}`;
+    items.push(last ? `<span class="current">${esc(label)}</span>` : `<a href="${href}">${esc(label)}</a>`);
+  });
+  return `<nav class="breadcrumb" aria-label="Percorso">
+    <span class="crumbs">${items.join('<span class="sep">/</span>')}</span>
+    <a class="btn small" href="#/books">Tutte le opere</a>
+  </nav>`;
+}
+
+function continueStrip(books) {
+  if (!books.length) return '';
+  return `<section class="continue-strip">
+      <div class="section-title"><h2>Continua a leggere</h2><span class="meta">${books.length} in corso</span></div>
+      <div class="continue-list">
+        ${books.map((b) => {
+          const label = readingLabel(b) || 'in lettura';
+          const percent = b.progress ? ` · ${Math.round(b.progress * 100)}%` : '';
+          return `<a class="continue-card" href="#/read/${b.id}">
+            <img src="${b.coverUrl}" alt="">
+            <div><div class="t">${esc(bookLabel(b))}</div><div class="p">${esc(label + percent)}</div></div>
+          </a>`;
+        }).join('')}
+      </div>
+    </section>`;
+}
+
+/** Home: one shelf per library root, its folders and the books in the root. */
+async function renderHome() {
+  if (hasFilters()) return renderFlat();
+
+  const [home, cont, facets] = await Promise.all([
+    api('/api/folders/home'),
+    api('/api/continue'),
+    api('/api/facets'),
+  ]);
+  state.facets = facets;
+  updateFacetSelects();
+
+  const total = home.roots.reduce((sum, root) => sum + root.bookCount, 0);
+  const multiple = home.roots.length > 1;
+  const sections = home.roots.map((root) => {
+    const heading = multiple
+      ? `<div class="section-title"><h2>${esc(root.name)}</h2><span class="meta">${esc(root.libraryRoot)}</span></div>`
+      : '';
+    const folders = root.folders.length
+      ? `<div class="subhead">${plural(root.folderCount, 'cartella', 'cartelle')}</div>${folderGrid(root.folders)}`
+      : '';
+    const books = root.books.length
+      ? `<div class="subhead">Libri nella radice (${root.directCount})</div>${bookCollection(root.books)}`
+      : '';
+    return `<section class="root-section">${heading}${folders}${books}</section>`;
+  }).join('');
+
+  viewEl.innerHTML = `${continueStrip(cont.books)}
+    <div class="section-title">
+      <h2>Cartelle</h2>
+      <span class="meta">${plural(total, 'opera', 'opere')} in tutta la libreria</span>
+      <a class="btn small push" href="#/books">Tutte le opere</a>
+    </div>
+    ${home.roots.length ? sections : emptyLibraryHtml()}`;
+}
+
+/** One folder: breadcrumb, its subfolders and the books it holds directly. */
+async function renderFolder(id) {
+  if (hasFilters()) return renderFlat({ folderId: id });
+
+  const [data, facets] = await Promise.all([api(`/api/folders/${id}`), api('/api/facets')]);
+  state.facets = facets;
+  updateFacetSelects();
+
+  const folder = data.folder;
+  const missing = folder.missingCount
+    ? `<span class="missing"> · ${plural(folder.missingCount, 'file non trovato', 'file non trovati')}</span>`
+    : '';
+  const folders = data.folders.length
+    ? `<div class="subhead">Sottocartelle (${data.folderCount})</div>${folderGrid(data.folders)}`
+    : '';
+  const books = data.books.length
+    ? `<div class="subhead">Libri in questa cartella (${data.books.length})</div>${bookCollection(data.books)}`
+    : '';
+  const empty = !data.folders.length && !data.books.length
+    ? '<div class="empty"><h3>Cartella vuota</h3><p>Nessun libro e nessuna sottocartella.</p></div>'
+    : '';
+
+  viewEl.innerHTML = `${breadcrumbHtml(data.breadcrumb)}
+    <div class="section-title">
+      <h2>${esc(folder.name)}</h2>
+      <span class="meta">${plural(folder.bookCount, 'opera', 'opere')}${missing}</span>
+    </div>
+    ${folders}${books}${empty}`;
+}
+
+/**
+ * Flat view of the works. Search and filters always run over the whole
+ * library, from wherever they are used, and the header says so.
+ */
+async function renderFlat({ folderId = null } = {}) {
   const params = new URLSearchParams();
   if (state.q) params.set('q', state.q);
   if (state.format) params.set('format', state.format);
   if (state.author) params.set('author', state.author);
   params.set('sort', state.sort);
 
-  const [list, facets, cont] = await Promise.all([
-    api(`/api/books?${params.toString()}`),
-    api('/api/facets'),
-    api('/api/continue'),
-  ]);
+  const [list, facets] = await Promise.all([api(`/api/books?${params.toString()}`), api('/api/facets')]);
   state.facets = facets;
   updateFacetSelects();
 
-  const continueHtml = cont.books.length
-    ? `<section class="continue-strip">
-        <div class="section-title"><h2>Continua a leggere</h2><span class="meta">${cont.books.length} in corso</span></div>
-        <div class="continue-list">
-          ${cont.books.map((b) => {
-            const label = readingLabel(b) || 'in lettura';
-            const percent = b.progress ? ` · ${Math.round(b.progress * 100)}%` : '';
-            return `<a class="continue-card" href="#/read/${b.id}">
-              <img src="${b.coverUrl}" alt="">
-              <div><div class="t">${esc(bookLabel(b))}</div><div class="p">${esc(label + percent)}</div></div>
-            </a>`;
-          }).join('')}
-        </div>
-      </section>`
-    : '';
-
+  const filtered = hasFilters();
+  const summary = filterSummary();
   const count = list.count;
-  const filterSummary = [
-    state.q ? `ricerca “${esc(state.q)}”` : null,
-    state.format ? `formato ${state.format.toUpperCase()}` : null,
-    state.author ? `autore ${esc(state.author)}` : null,
-  ].filter(Boolean).join(' · ');
-
-  const booksHtml = count
-    ? state.layout === 'grid'
-      ? `<div class="grid">${list.books.map(bookCard).join('')}</div>`
-      : `<div class="list">${list.books.map(bookRow).join('')}</div>`
+  const heading = filtered
+    ? `<h2>Risultati</h2><span class="meta">${plural(count, 'risultato', 'risultati')} in tutta la libreria</span>`
+    : `<h2>Tutte le opere</h2><span class="meta">${plural(count, 'opera', 'opere')}</span>`;
+  const scope = filtered
+    ? `<p class="scope-note">Ricerca e filtri cercano in tutta la libreria, non solo nella cartella in cui ti trovi.</p>`
+    : '';
+  const clear = filtered
+    ? '<button type="button" class="btn small" id="clear-filters">Azzera ricerca e filtri</button>'
+    : '';
+  const back = folderId
+    ? `<a class="btn small" href="#/folder/${folderId}">← Torna alla cartella</a>`
+    : '<a class="btn small" href="#/">← Cartelle</a>';
+  const books = count
+    ? bookCollection(list.books)
     : `<div class="empty">
         <h3>Nessun libro trovato</h3>
-        <p>${filterSummary ? `Nessun risultato per ${filterSummary}.` : 'La libreria è vuota.'}</p>
-        <p>Controlla la variabile <code>LIBRARY_PATHS</code> e premi <strong>Scansiona</strong>.</p>
+        <p>${summary ? `Nessun risultato per ${summary}.` : 'La libreria è vuota.'}</p>
       </div>`;
 
-  viewEl.innerHTML = `${continueHtml}
-    <div class="section-title">
-      <h2>Libreria</h2>
-      <span class="meta">${count} ${count === 1 ? 'opera' : 'opere'}${filterSummary ? ` · ${filterSummary}` : ''}</span>
-    </div>
-    ${booksHtml}`;
+  viewEl.innerHTML = `<nav class="breadcrumb" aria-label="Percorso">
+      <span class="crumbs">${filtered ? 'Tutta la libreria' : 'Tutte le opere'}</span>
+      ${back}
+    </nav>
+    <div class="section-title">${heading}${clear}</div>
+    ${scope}${books}`;
+
+  const clearButton = document.getElementById('clear-filters');
+  if (clearButton) {
+    clearButton.addEventListener('click', () => {
+      clearFilters();
+      renderRoute();
+    });
+  }
+  const backLink = document.getElementById('back-link');
+  if (backLink) {
+    backLink.addEventListener('click', (event) => {
+      clearFilters();
+      const target = backLink.getAttribute('href');
+      if (location.hash === target) {
+        event.preventDefault();
+        renderRoute();
+      }
+    });
+  }
+}
+
+function clearFilters() {
+  state.q = '';
+  state.format = '';
+  state.author = '';
+  searchEl.value = '';
+}
+
+function renderRoute() {
+  const current = parseRoute();
+  if (current.name === 'book' || current.name === 'read') return;
+  route();
 }
 
 // ---------- detail ----------
@@ -229,7 +406,7 @@ async function renderDetail(id) {
   const rawAuthor = book.authorRaw && book.authorRaw !== book.author ? book.authorRaw : null;
 
   viewEl.innerHTML = `
-    <div class="section-title"><a class="btn" href="#/">← Libreria</a></div>
+    <div class="section-title"><a class="btn" href="#/">← Cartelle</a></div>
     <div class="detail">
       <div class="cover-col">
         <img class="cover" src="${book.coverUrl}" alt="Copertina di ${esc(book.title)}">
@@ -343,7 +520,8 @@ async function pollScan() {
     } else {
       scanStatusEl.textContent = '';
     }
-    if (parseRoute().name === 'library') await renderLibrary();
+    const current = parseRoute();
+    if (current.name !== 'book' && current.name !== 'read') await route();
   } catch (err) {
     state.scanPoll = setTimeout(pollScan, 2000);
   }
@@ -367,21 +545,21 @@ searchEl.addEventListener('input', () => {
   clearTimeout(searchTimer);
   searchTimer = setTimeout(() => {
     state.q = searchEl.value.trim();
-    if (parseRoute().name === 'library') renderLibrary();
+    renderRoute();
   }, 180);
 });
 
 formatEl.addEventListener('change', () => {
   state.format = formatEl.value;
-  if (parseRoute().name === 'library') renderLibrary();
+  renderRoute();
 });
 authorEl.addEventListener('change', () => {
   state.author = authorEl.value;
-  if (parseRoute().name === 'library') renderLibrary();
+  renderRoute();
 });
 sortEl.addEventListener('change', () => {
   state.sort = sortEl.value;
-  if (parseRoute().name === 'library') renderLibrary();
+  renderRoute();
 });
 rescanEl.addEventListener('click', startScan);
 
@@ -392,7 +570,7 @@ for (const button of document.querySelectorAll('.view-toggle button')) {
     for (const other of document.querySelectorAll('.view-toggle button')) {
       other.classList.toggle('active', other === button);
     }
-    if (parseRoute().name === 'library') renderLibrary();
+    renderRoute();
   });
 }
 
@@ -401,5 +579,10 @@ for (const button of document.querySelectorAll('.view-toggle button')) {
 }
 
 // Kick off: route + initial scan status.
-route();
-pollScan();
+api('/api/config')
+  .then((config) => { state.libraryPaths = config.libraryPaths || []; })
+  .catch(() => { /* the breadcrumb falls back to the folder names */ })
+  .finally(() => {
+    route();
+    pollScan();
+  });

@@ -8,7 +8,7 @@
 import { getMeta, setMeta } from './db.js';
 import { cleanTitle, cleanAuthor, shortTitle } from './metadata/clean.js';
 
-export const CLEAN_BACKFILL_KEY = 'clean_backfill_v1';
+export const CLEAN_BACKFILL_KEY = 'clean_backfill_v2';
 
 /**
  * @returns {{ran: boolean, updated: number}}

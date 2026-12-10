@@ -51,6 +51,40 @@ CREATE TABLE IF NOT EXISTS meta (
 `;
 
 /**
+ * Folder tree for the library browser. Rebuilt by the scanner from the books
+ * table; rows carry recursive counts and the four covers of the composite
+ * image, so rendering a page never walks the whole tree.
+ */
+const FOLDERS_SCHEMA = `
+CREATE TABLE IF NOT EXISTS folders (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  library_root TEXT NOT NULL,
+  rel_path TEXT NOT NULL,
+  parent_rel_path TEXT,
+  parent_id INTEGER,
+  name TEXT NOT NULL,
+  depth INTEGER NOT NULL DEFAULT 0,
+  book_count INTEGER NOT NULL DEFAULT 0,
+  missing_count INTEGER NOT NULL DEFAULT 0,
+  direct_count INTEGER NOT NULL DEFAULT 0,
+  cover_sig TEXT,
+  cover_books TEXT,
+  cover_file TEXT,
+  scan_epoch INTEGER,
+  updated_at INTEGER,
+  UNIQUE(library_root, rel_path)
+);
+CREATE INDEX IF NOT EXISTS idx_folders_parent ON folders(parent_id);
+`;
+
+/** Indexes that depend on columns added after the first release. */
+const LATE_INDEXES = `
+CREATE INDEX IF NOT EXISTS idx_books_folder ON books(folder_id);
+CREATE INDEX IF NOT EXISTS idx_books_dir ON books(library_root, dir_rel);
+`;
+
+
+/**
  * Columns added after the first release. CREATE TABLE IF NOT EXISTS does not
  * touch an existing database, so older ones get them with ALTER TABLE.
  */
@@ -58,6 +92,8 @@ const EXTRA_COLUMNS = [
   ['title_short', 'TEXT'],
   ['title_raw', 'TEXT'],
   ['author_raw', 'TEXT'],
+  ['dir_rel', 'TEXT'],
+  ['folder_id', 'INTEGER'],
 ];
 
 function ensureColumns(db) {
@@ -100,7 +136,9 @@ export function openDatabase(dbPath) {
   db.pragma(wal ? 'journal_mode = WAL' : 'journal_mode = DELETE');
   if (wal) db.pragma('synchronous = NORMAL');
   db.exec(SCHEMA);
+  db.exec(FOLDERS_SCHEMA);
   ensureColumns(db);
+  db.exec(LATE_INDEXES);
   return db;
 }
 
