@@ -201,13 +201,16 @@ function folderCard(folder) {
   const details = gone
     ? `${plural(folder.missingCount, 'file non trovato', 'file non trovati')}`
     : `${plural(folder.bookCount, 'opera', 'opere')}${folder.missingCount ? ` · ${folder.missingCount} mancanti` : ''}`;
+  // Name and count live in the caption below the cover: nothing is drawn on top
+  // of the composite image, so the tiles stay readable at any card width.
   return `<a class="folder-card${gone ? ' gone' : ''}" href="#/folder/${folder.id}">
     <div class="cover-wrap">
       <img src="${folder.coverUrl}" alt="Copertina della cartella ${esc(folder.name)}" loading="lazy">
-      <span class="badge">${gone ? '—' : folder.bookCount}</span>
     </div>
-    <div class="title">${esc(folder.name)}</div>
-    <div class="author">${esc(details)}</div>
+    <div class="caption">
+      <div class="title">${esc(folder.name)}</div>
+      <div class="author">${esc(details)}</div>
+    </div>
   </a>`;
 }
 

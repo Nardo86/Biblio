@@ -167,9 +167,10 @@ select {
   gap: 22px 18px;
 }
 
-.folder-card { display: flex; flex-direction: column; gap: 8px; }
+.folder-card { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .folder-card .cover-wrap {
   position: relative;
+  flex: none;
   aspect-ratio: 2 / 3;
   border-radius: 8px;
   overflow: hidden;
@@ -179,14 +180,18 @@ select {
 }
 .folder-card:hover .cover-wrap { transform: translateY(-2px); }
 .folder-card .cover-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; }
-.folder-card .badge {
-  position: absolute; bottom: 6px; right: 6px;
-  background: rgba(20, 18, 15, 0.78); color: #fff;
-  font-size: 10px; letter-spacing: 0.04em;
-  padding: 3px 7px; border-radius: 999px;
+/* Caption sits below the cover in its own block, so the folder name and the
+   work count never touch the composite image at any card width. */
+.folder-card .caption {
+  display: flex; flex-direction: column; gap: 3px;
+  padding: 0 2px; min-width: 0;
 }
-.folder-card .title { font-weight: 600; font-size: 13.5px; line-height: 1.3; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-.folder-card .author { color: var(--muted); font-size: 12.5px; }
+.folder-card .title {
+  font-weight: 600; font-size: 13.5px; line-height: 1.35;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden; overflow-wrap: anywhere;
+}
+.folder-card .author { color: var(--muted); font-size: 12.5px; line-height: 1.35; overflow-wrap: anywhere; }
 .folder-card.gone .cover-wrap { opacity: 0.55; }
 .folder-card.gone .author { color: #a33; }
 
