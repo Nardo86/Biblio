@@ -262,6 +262,10 @@ body.reading .view { padding: 0; max-width: none; }
   border: 1px solid #47474f; border-radius: 7px; padding: 5px 4px;
 }
 .reader-bar .zoom-label { color: #b9b9c2; min-width: 44px; text-align: center; }
+.reader-bar button.zoom-lock { color: #b9b9c2; }
+.reader-bar button.zoom-lock.active {
+  background: var(--accent); border-color: #a3713d; color: #fdf6ec;
+}
 
 /* PDF: one page at a time; gestures are handled with Pointer Events, so the
    browser must not steal pans, pinches or double taps. */
@@ -283,7 +287,11 @@ body.reading .view { padding: 0; max-width: none; }
 .epub-frame-wrap { flex: 1; overflow: hidden; background: #fff; display: flex; justify-content: center; }
 .epub-frame { width: 100%; max-width: 900px; height: 100%; border: 0; background: #fff; }
 
-.reader-loading { display: grid; place-items: center; height: 100%; color: #ddd; font-size: 14px; }
+.reader-loading { display: flex; align-items: center; justify-content: center; gap: 10px; height: 100%; color: #ddd; font-size: 14px; }
+/* The loading overlay of the PDF reader sits on the dark page background. */
+.reader-loading .spinner { width: 16px; height: 16px; margin: 0; border-color: #55555f; border-top-color: #e8c9a0; }
+.reader-loading.error { color: #ffb4a2; }
+.reader-loading.error .spinner { display: none; }
 
 /* ---------- toast ---------- */
 
