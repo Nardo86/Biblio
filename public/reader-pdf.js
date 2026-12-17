@@ -1,16 +1,22 @@
 // PDF reader: one page at a time (plus a light prefetch of the neighbour),
 // driven by Pointer Events — pinch zoom, pan, swipe, and a double tap that
-// re-applies the last zoom level around the tapped point. The zoom level is
-// remembered per book in the reading position.
+// re-applies the last zoom level around the tapped point. A new page always
+// opens whole and from its top; the reader can lock the zoom level so it
+// carries over between pages. The zoom level is remembered per book.
 const pdfjsLib = await import('/vendor/pdfjs/pdf.mjs');
 pdfjsLib.GlobalWorkerOptions.workerSrc = '/vendor/pdfjs/pdf.worker.mjs';
 
 const MIN_ZOOM = 1; // 1 = page fitted to the viewport
-const MAX_ZOOM = 4;
+const MAX_ZOOM = 10; // 1000%: a portrait page fitted to the height needs it
 const DEFAULT_TAP_ZOOM = 2;
 // A single rendered page never needs more than this: it keeps a 400-page scan
-// from ballooning the tab while the user zooms in and out.
-const MAX_CANVAS_PIXELS = 6_000_000;
+// from ballooning the tab while the user zooms in and out. The budget grows
+// with the zoom level (up to the hard ceiling) so text stays sharp well past
+// the fitted size instead of being a CSS-scaled thumbnail.
+const BASE_CANVAS_PIXELS = 6_000_000;
+const MAX_CANVAS_PIXELS = 16_000_000;
+// Fast page turns never flash the loading indicator.
+const LOADING_DELAY_MS = 150;
 const DOUBLE_TAP_MS = 300;
 const DOUBLE_TAP_PX = 30;
 const SWIPE_MIN_PX = 55;
@@ -28,10 +34,14 @@ function wait(ms) {
 export async function mount(container, { book, savePosition }) {
   const position = book.position || {};
   const startPage = Math.max(1, Number(position.page) || 1);
-  const savedZoom = clamp(Number(position.zoom) || MIN_ZOOM, MIN_ZOOM, MAX_ZOOM);
-  const savedTapZoom = Number(position.lastZoom) > MIN_ZOOM + 0.01
-    ? clamp(Number(position.lastZoom), MIN_ZOOM, MAX_ZOOM)
-    : DEFAULT_TAP_ZOOM;
+  // The zoom to re-apply on a double tap: the last level the reader used.
+  const rememberedZoom = clamp(
+    Number(position.lastZoom) > MIN_ZOOM + 0.01
+      ? Number(position.lastZoom)
+      : Number(position.zoom) || DEFAULT_TAP_ZOOM,
+    MIN_ZOOM,
+    MAX_ZOOM,
+  );
 
   container.innerHTML = `
     <div class="reader pdf-reader">
@@ -47,26 +57,52 @@ export async function mount(container, { book, savePosition }) {
         <span class="zoom-label">100%</span>
         <button type="button" data-act="zoom-in" title="Ingrandisci">+</button>
         <button type="button" data-act="fit" title="Adatta alla pagina">Adatta</button>
+        <button type="button" class="zoom-lock" data-act="lock-zoom" aria-pressed="false"
+          title="Mantieni lo zoom tra le pagine">Mantieni zoom</button>
       </div>
       <div class="pdf-viewport" id="pdf-viewport">
         <div class="pdf-stage" id="pdf-stage"></div>
-        <div class="reader-loading" id="pdf-loading">Caricamento del PDF…</div>
+        <div class="reader-loading" id="pdf-loading" role="status" aria-live="polite">
+          <span class="spinner"></span><span class="loading-text">Apro il libro…</span>
+        </div>
       </div>
     </div>`;
 
   const viewportEl = container.querySelector('#pdf-viewport');
   const stageEl = container.querySelector('#pdf-stage');
   const loadingEl = container.querySelector('#pdf-loading');
+  const loadingText = container.querySelector('#pdf-loading .loading-text');
   const pageInput = container.querySelector('.page-input');
   const pageTotal = container.querySelector('.page-total');
   const zoomLabel = container.querySelector('.zoom-label');
+  const lockButton = container.querySelector('.zoom-lock');
+
+  function showLoading(text) {
+    loadingEl.classList.remove('error');
+    if (text) loadingText.textContent = text;
+    loadingEl.hidden = false;
+  }
+
+  function hideLoading() {
+    loadingEl.hidden = true;
+  }
+
+  /** A failed page stays on screen saying what happened, not a blank page. */
+  function showLoadingError(text) {
+    loadingEl.classList.add('error');
+    loadingText.textContent = text;
+    loadingEl.hidden = false;
+  }
 
   const state = {
     doc: null,
     numPages: 0,
     page: startPage,
-    zoom: savedZoom,
-    lastZoom: savedTapZoom,
+    // A book always opens on the whole page; a double tap brings back the
+    // remembered zoom level.
+    zoom: MIN_ZOOM,
+    lastZoom: rememberedZoom,
+    lockZoom: position.lockZoom === true,
     tx: 0,
     ty: 0,
     fit: { w: 600, h: 800 },
@@ -99,7 +135,7 @@ export async function mount(container, { book, savePosition }) {
     }).promise;
   } catch (err) {
     console.warn('cannot open pdf', err);
-    loadingEl.textContent = 'Impossibile aprire questo PDF.';
+    showLoadingError('Impossibile aprire questo PDF.');
     return () => {};
   }
 
@@ -161,19 +197,37 @@ export async function mount(container, { book, savePosition }) {
   }
 
   /**
+   * Pixel budget for one rendered page: it grows with the zoom level up to a
+   * hard ceiling, so a 400-page scan stays one canvas in memory.
+   */
+  function canvasBudget(budgetFactor = 1) {
+    return Math.min(
+      MAX_CANVAS_PIXELS,
+      BASE_CANVAS_PIXELS * Math.max(1, Math.min(state.zoom, 4)),
+    ) * budgetFactor;
+  }
+
+  /** Render scale a page of this base size needs for the current zoom. */
+  function renderScaleFor(baseWidth, baseHeight, budgetFactor = 1) {
+    const cssScale = state.fit.w / baseWidth;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const wanted = cssScale * dpr * Math.min(state.zoom, MAX_ZOOM);
+    const cap = Math.sqrt(canvasBudget(budgetFactor) / (baseWidth * baseHeight));
+    return Math.max(0.2, Math.min(wanted, cap));
+  }
+
+  /**
    * Render one page into a canvas. The canvas is displayed at the fitted size
    * and the stage transform does the zooming; the backing store is rendered
-   * larger (bounded by MAX_CANVAS_PIXELS) so text stays sharp when zoomed.
+   * larger — the higher the zoom, the larger the budget — so text stays sharp
+   * at 1000% instead of being a CSS-scaled thumbnail.
    */
-  async function renderPageInto(canvas, num, { slot = 'main' } = {}) {
+  async function renderPageInto(canvas, num, { slot = 'main', budgetFactor = 1 } = {}) {
     const page = await getPage(num);
     const base = page.getViewport({ scale: 1 });
     const cssScale = state.fit.w / base.width;
     const cssViewport = page.getViewport({ scale: cssScale });
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const quality = Math.min(state.zoom, 3);
-    const maxScale = Math.sqrt(MAX_CANVAS_PIXELS / (base.width * base.height));
-    const renderScale = Math.max(0.2, Math.min(cssScale * dpr * quality, maxScale));
+    const renderScale = renderScaleFor(base.width, base.height, budgetFactor);
     const renderViewport = page.getViewport({ scale: renderScale });
 
     canvas.width = Math.max(1, Math.floor(renderViewport.width));
@@ -181,6 +235,11 @@ export async function mount(container, { book, savePosition }) {
     canvas.style.width = `${Math.round(cssViewport.width)}px`;
     canvas.style.height = `${Math.round(cssViewport.height)}px`;
     canvas.style.top = `${Math.max(0, Math.round((state.fit.h - cssViewport.height) / 2))}px`;
+    // Remembered so a reused prefetched page can be re-rendered sharper when
+    // the scale it was drawn at is no longer enough.
+    canvas.dataset.renderScale = String(renderScale);
+    canvas.dataset.baseW = String(base.width);
+    canvas.dataset.baseH = String(base.height);
 
     const ctx = canvas.getContext('2d', { alpha: false });
     ctx.fillStyle = '#ffffff';
@@ -223,13 +282,15 @@ export async function mount(container, { book, savePosition }) {
     }
     const next = num + 1;
     if (next > state.numPages) return;
-    // One adjacent page only, rendered off-screen and thrown away as soon as the
-    // reader moves somewhere else.
+    // One adjacent page only, rendered off-screen at half the pixel budget (the
+    // tab never holds two full-size pages) and thrown away as soon as the reader
+    // moves somewhere else. If it turns out too soft for the zoom, the current
+    // page is re-rendered sharper once the turn has settled.
     const canvas = document.createElement('canvas');
     canvas.className = 'pdf-canvas';
-    renderPageInto(canvas, next, { slot: 'prefetch' }).then((ok) => {
+    renderPageInto(canvas, next, { slot: 'prefetch', budgetFactor: 0.5 }).then((ok) => {
       if (!ok || state.destroyed || state.page !== num) return;
-      state.neighbour = { num: next, canvas, zoom: state.zoom };
+      state.neighbour = { num: next, canvas };
     });
   }
 
@@ -241,25 +302,46 @@ export async function mount(container, { book, savePosition }) {
     }
     const dir = direction || (target > state.page ? 1 : -1);
     state.page = target;
+    // A new page always opens whole and from its top; the reader can ask to
+    // keep the zoom level between pages ("Mantieni zoom").
+    if (!state.lockZoom) state.zoom = MIN_ZOOM;
+    state.tx = 0;
+    state.ty = 0;
     updateBar();
     scheduleSave();
     cancelRender();
 
     const token = ++state.renderToken;
+    // Slow pages get an indicator; a turn that finishes under ~150 ms never
+    // flashes it.
+    let loadingShown = false;
+    const loadingTimer = setTimeout(() => {
+      loadingShown = true;
+      showLoading(`Carico pagina ${target}…`);
+    }, LOADING_DELAY_MS);
+    const stopLoading = () => {
+      clearTimeout(loadingTimer);
+      if (loadingShown) hideLoading();
+    };
+
     let incoming;
     let reused = false;
-    let reusedZoom = 0;
     if (state.neighbour && state.neighbour.num === target) {
       incoming = state.neighbour.canvas;
       reused = true;
-      reusedZoom = state.neighbour.zoom;
       state.neighbour = null;
     } else {
       dropNeighbour();
       incoming = document.createElement('canvas');
       incoming.className = 'pdf-canvas';
       const ok = await renderPageInto(incoming, target);
-      if (!ok || state.destroyed || token !== state.renderToken) return;
+      if (!ok || state.destroyed || token !== state.renderToken) {
+        stopLoading();
+        if (!state.destroyed && token === state.renderToken) {
+          showLoadingError(`Impossibile caricare la pagina ${target}.`);
+        }
+        return;
+      }
     }
 
     clampOffsets();
@@ -268,6 +350,7 @@ export async function mount(container, { book, savePosition }) {
       stageEl.replaceChildren(incoming);
       state.canvas = incoming;
       applyTransform();
+      stopLoading();
       prefetch(target);
       return;
     }
@@ -290,8 +373,18 @@ export async function mount(container, { book, savePosition }) {
     incoming.style.left = '0px';
     state.canvas = incoming;
     applyTransform();
+    stopLoading();
     prefetch(target);
-    if (reused && Math.abs(reusedZoom - state.zoom) > 0.01) scheduleSharpRender();
+    if (reused && needsSharpRender(incoming)) scheduleSharpRender();
+  }
+
+  /** True when a reused prefetched page was drawn at too low a resolution. */
+  function needsSharpRender(canvas) {
+    const baseW = Number(canvas.dataset.baseW);
+    const baseH = Number(canvas.dataset.baseH);
+    const drawn = Number(canvas.dataset.renderScale);
+    if (!baseW || !baseH || !drawn) return false;
+    return drawn < renderScaleFor(baseW, baseH) * 0.85;
   }
 
   /** Re-render the current page at the resolution the new zoom level needs. */
@@ -317,6 +410,8 @@ export async function mount(container, { book, savePosition }) {
     pageInput.value = String(state.page);
     pageTotal.textContent = `/ ${state.numPages || '—'}`;
     zoomLabel.textContent = `${Math.round(state.zoom * 100)}%`;
+    lockButton.classList.toggle('active', state.lockZoom);
+    lockButton.setAttribute('aria-pressed', state.lockZoom ? 'true' : 'false');
   }
 
   function saveNow() {
@@ -327,6 +422,7 @@ export async function mount(container, { book, savePosition }) {
         page: state.page,
         zoom: Number(state.zoom.toFixed(3)),
         lastZoom: Number(state.lastZoom.toFixed(3)),
+        lockZoom: state.lockZoom,
         numPages: state.numPages,
       },
       clamp(progress, 0, 1),
@@ -587,6 +683,11 @@ export async function mount(container, { book, savePosition }) {
     if (action === 'zoom-in') { zoomAt(state.zoom * 1.25, cx, cy); finishZoom(); }
     if (action === 'zoom-out') { zoomAt(state.zoom / 1.25, cx, cy); finishZoom(); }
     if (action === 'fit') { zoomAt(MIN_ZOOM, cx, cy); finishZoom(); }
+    if (action === 'lock-zoom') {
+      state.lockZoom = !state.lockZoom;
+      updateBar();
+      scheduleSave();
+    }
   });
 
   pageInput.addEventListener('change', () => goToPage(Number(pageInput.value) || 1));
@@ -631,12 +732,13 @@ export async function mount(container, { book, savePosition }) {
   window.addEventListener('beforeunload', onUnload);
 
   await computeFit();
+  showLoading(`Carico pagina ${state.page}…`);
   await goToPage(state.page);
   if (state.destroyed) return () => {};
   clampOffsets();
   applyTransform();
   updateBar();
-  loadingEl.hidden = true;
+  hideLoading();
   if (state.zoom > MIN_ZOOM + 0.01) scheduleSharpRender();
 
   return () => {

@@ -100,6 +100,10 @@ function parseRoute() {
   return { name: 'home' };
 }
 
+// The app owns scrolling: the browser must not restore an old scroll offset
+// when navigating back, or the book card opens at its bottom.
+if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
+
 async function route() {
   if (state.readerCleanup) {
     try { state.readerCleanup(); } catch { /* ignore */ }
@@ -116,6 +120,10 @@ async function route() {
   } catch (err) {
     viewEl.innerHTML = `<div class="empty"><h3>Errore</h3><p>${esc(err.message)}</p></div>`;
   }
+  // Every page but the reader opens from the top: the book card must show its
+  // "read" button, not the end of the page. The reading position is restored
+  // inside the reader, never through the page scroll.
+  if (current.name !== 'read') window.scrollTo(0, 0);
 }
 
 window.addEventListener('hashchange', route);
@@ -482,10 +490,9 @@ async function renderDetail(id) {
 // ---------- reader ----------
 
 async function renderReader(id) {
-  const book = await api(`/api/books/${id}`);
-  if (book.missing) throw new Error('Il file non è più disponibile su disco.');
+  // Something on screen straight away: opening a big scan takes a few seconds.
   document.body.classList.add('reading');
-  viewEl.innerHTML = '<div class="reader-loading">Apertura del libro…</div>';
+  viewEl.innerHTML = '<div class="reader-loading"><span class="spinner"></span><span>Apro il libro…</span></div>';
 
   const savePosition = async (position, progress) => {
     try {
@@ -496,6 +503,8 @@ async function renderReader(id) {
   };
 
   try {
+    const book = await api(`/api/books/${id}`);
+    if (book.missing) throw new Error('Il file non è più disponibile su disco.');
     const module = await import(book.format === 'pdf' ? '/reader-pdf.js' : '/reader-epub.js');
     state.readerCleanup = await module.mount(viewEl, { book, savePosition });
   } catch (err) {
