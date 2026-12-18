@@ -1,53 +1,54 @@
 # Biblioteca
 
-Libreria self-hosted per EPUB e PDF: indicizza le cartelle che le indichi, mostra le copertine e
-ti lascia leggere i libri direttamente nel browser. Gira in un solo container Docker con database
-SQLite interno: nessun servizio esterno, nessuna chiamata di rete a runtime.
+Self-hosted library for EPUB and PDF files: it indexes the folders you point it at, shows the
+covers and lets you read the books right in the browser. It runs in a single Docker container
+with an embedded SQLite database: no external services, no network calls at runtime.
 
-> **Stato:** progetto personale, in sviluppo. Funziona, ma non è testato su librerie e
-> dispositivi diversi da quelli dell'autore. Issue e PR benvenute.
+> **Status:** personal project, under development. It works, but it has not been tested on
+> libraries and devices other than the author's. Issues and PRs welcome.
 
-- Sorgenti: <https://github.com/Nardo86/Biblio>
-- Immagine Docker: <https://hub.docker.com/r/nardo86/biblioteca> (`linux/amd64`, `linux/arm64`)
+- Source: <https://github.com/Nardo86/Biblio>
+- Docker image: <https://hub.docker.com/r/nardo86/biblioteca> (`linux/amd64`, `linux/arm64`)
 
-## Cosa fa
+The user interface is in Italian.
 
-- **Scansione** ricorsiva delle cartelle di libreria (`LIBRARY_PATHS`), avviata all'avvio e
-  ripetibile dal pulsante *Scansiona*. È incrementale: i file già indicizzati con stessa dimensione
-  e data di modifica vengono saltati, quelli spariti dal disco vengono segnati come mancanti.
-- **Metadati** da EPUB (titolo, autore, anno, lingua, descrizione, editore) e da PDF (dizionario
-  Info e XMP). Se mancano, il titolo viene ricavato dal nome del file.
-- **Copertine**: immagine di copertina dell'EPUB se presente, altrimenti la **sola prima pagina**
-  del PDF a scala ridotta (600 px di larghezza) o la prima pagina di testo dell'EPUB resa come
-  immagine. Chi non ha copertina riceve una card colorata deterministica con le iniziali. Tutto
-  generato in locale; per i PDF metadati e copertina si ricavano in un processo separato, così una
-  scansione da 30 MB non blocca il resto dell'app.
-- **Pulizia di titoli e autori** durante la scansione, con regole deterministiche: autori
-  invertiti ("Carroll, Lewis, 1832-1898" → "Lewis Carroll"), date di nascita e morte, suffissi
-  tra parentesi, più autori, punteggiatura finale, titoli TUTTO MAIUSCOLO. Per la griglia c'è un
-  titolo breve, senza il sottotitolo quando è lungo ("…; or, The whale" si taglia sempre). I valori
-  originali restano visibili nella scheda del libro.
-- **Navigazione per cartelle**: la home mostra le cartelle di ogni libreria con una copertina
-  composta 2×2 e il numero di libri contenuti (anche nelle sottocartelle); dentro una cartella ci
-  sono le sottocartelle, i suoi libri e il percorso cliccabile. L'albero si ricostruisce a ogni
-  scansione e le copertine composte restano in cache, quindi aprire una pagina non riattraversa
-  la libreria.
-- **Libreria**: vista griglia o elenco di tutte le opere, ricerca su titolo e autore (sempre
-  globale), filtri per autore e formato, ordinamento. Scheda libro con tutti i dati e modifica manuale di titolo/autore/anno/descrizione
-  (le modifiche manuali non vengono mai sovrascritte dalle scansioni successive).
-- **Lettore PDF** con pdf.js incluso nell'app (nessuna CDN): una pagina per volta, resa nel
-  browser e liberata appena esci dalla pagina, così anche un PDF scansionato di centinaia di
-  pagine resta leggero. Il file viene scaricato a pezzi (richieste HTTP a range), solo le parti
-  che servono alla pagina aperta. Gesti con Pointer Events: pinch zoom (100%–1000%), pan a due dita, swipe
-  per cambiare pagina, doppio tap che riapplica l'ultimo zoom usato centrandolo sul punto toccato.
-  Frecce, rotella e barra dei pulsanti funzionano anche da desktop.
-- **Lettore EPUB** servito dall'app con capitoli in iframe isolato, controllo dimensione testo e zoom.
-  La posizione di lettura (pagina PDF + livello di zoom, capitolo+scroll EPUB) viene salvata e
-  ripristinata alla riapertura; la home mostra "Continua a leggere".
+## Features
 
-## Avvio rapido con Docker
+- **Scanning**: recursive scan of the library folders (`LIBRARY_PATHS`), run at startup and on
+  demand from the *Scansiona* (Scan) button. It is incremental: files already indexed with the
+  same size and modification time are skipped, files gone from disk are marked as missing.
+- **Metadata** from EPUB (title, author, year, language, description, publisher) and PDF (Info
+  dictionary and XMP). When missing, the title is derived from the file name.
+- **Covers**: the EPUB cover image when there is one, otherwise **only the first page** of the
+  PDF at reduced scale (600 px wide) or the first text page of the EPUB rendered as an image.
+  Books with no cover get a deterministic coloured card with their initials. Everything is
+  generated locally; PDF metadata and covers are extracted in a separate process, so a 30 MB
+  scan does not block the rest of the app.
+- **Title and author cleanup** during the scan, with deterministic rules: inverted authors
+  ("Carroll, Lewis, 1832-1898" → "Lewis Carroll"), birth and death dates, bracketed suffixes,
+  multiple authors, trailing punctuation, ALL CAPS titles. The grid shows a short title without
+  the subtitle when it is long ("…; or, The whale" is always cut). The original values stay
+  visible on the book page.
+- **Folder browsing**: the home page shows the folders of each library with a 2×2 composite
+  cover and the number of books they contain (subfolders included); inside a folder you get its
+  subfolders, its books and a clickable breadcrumb. The tree is rebuilt on every scan and the
+  composite covers are cached, so opening a page never walks the whole library.
+- **Library**: grid or list view of all the works, search on title and author (always global),
+  filters by author and format, sorting. Book page with all the details and manual editing of
+  title/author/year/description (manual edits are never overwritten by later scans).
+- **PDF reader** with pdf.js bundled in the app (no CDN): one page at a time, rendered in the
+  browser and released as soon as you leave it, so even a scanned PDF with hundreds of pages
+  stays light. The file is downloaded in pieces (HTTP range requests), only the parts the open
+  page needs. Pointer Events gestures: pinch zoom (100%–1000%), two-finger pan, swipe to turn
+  the page, double tap to reapply the last zoom level centred on the tapped point. Arrow keys,
+  mouse wheel and the toolbar work on desktop too.
+- **EPUB reader** served by the app, with chapters in an isolated iframe, text size control and
+  zoom. The reading position (PDF page + zoom level, EPUB chapter + scroll) is saved and restored
+  when you reopen the book; the home page shows *Continua a leggere* (Continue reading).
 
-Con l'immagine pubblicata basta un `docker-compose.yml` come questo:
+## Quick start with Docker
+
+With the published image, a `docker-compose.yml` like this is all you need:
 
 ```yaml
 services:
@@ -59,8 +60,8 @@ services:
     environment:
       LIBRARY_PATHS: "/books"
     volumes:
-      - "/home/mario/Libri:/books:ro"   # la tua cartella di libri, in sola lettura
-      - biblioteca-data:/data           # database e copertine generate
+      - "/home/you/Books:/books:ro"   # your book folder, read-only
+      - biblioteca-data:/data         # database and generated covers
     restart: unless-stopped
 
 volumes:
@@ -71,178 +72,179 @@ volumes:
 docker compose up -d
 ```
 
-Poi apri <http://localhost:8080>: la prima scansione parte da sola.
+Then open <http://localhost:8080>: the first scan starts on its own.
 
-Per provarla senza toccare i tuoi libri, clona il repository e usa il `docker-compose.yml`
-incluso, che monta la libreria di esempio (`sample-library/`, quattro libri con copertine):
+To try it without touching your books, clone the repository and use the bundled
+`docker-compose.yml`, which mounts the sample library (`sample-library/`, four books with
+covers):
 
 ```bash
 git clone https://github.com/Nardo86/Biblio.git && cd Biblio
-docker compose up            # usa l'immagine pubblicata
-docker compose up --build    # oppure la costruisce dai sorgenti
+docker compose up            # uses the published image
+docker compose up --build    # or builds it from source
 ```
 
-### Tag dell'immagine
+### Image tags
 
-| Tag | Contenuto |
+| Tag | Content |
 |---|---|
-| `latest` | ultima build da `main` |
-| `YYYY.MM` | build mensile automatica (il 1° del mese, con la base Node/Debian aggiornata) |
-| `X.Y.Z`, `X.Y` | release, da tag git `vX.Y.Z` |
+| `latest` | latest build from `main` |
+| `YYYY.MM` | automatic monthly build (on the 1st, with an up-to-date Node/Debian base) |
+| `X.Y.Z`, `X.Y` | releases, from `vX.Y.Z` git tags |
 
-### Usare le tue cartelle
+### Using your own folders
 
-Nel `docker-compose.yml` del repository cambia il lato sinistro del volume della libreria:
+In the repository's `docker-compose.yml`, change the left side of the library volume:
 
 ```yaml
 volumes:
-  - "/home/mario/Libri:/books:ro"
+  - "/home/you/Books:/books:ro"
 ```
 
-Per più cartelle, montale e separa i percorsi con i due punti:
+For more folders, mount each one and separate the paths with colons:
 
 ```yaml
 environment:
   LIBRARY_PATHS: "/books:/more-books"
 volumes:
-  - "/home/mario/Libri:/books:ro"
-  - "/home/mario/AltriLibri:/more-books:ro"
+  - "/home/you/Books:/books:ro"
+  - "/home/you/MoreBooks:/more-books:ro"
 ```
 
-Le cartelle sono montate **in sola lettura**: l'app non modifica mai i tuoi file.
-La porta pubblicata si cambia con la variabile `BIBLIOTECA_PORT` (default `8080`).
+The folders are mounted **read-only**: the app never modifies your files.
+The published port is set with the `BIBLIOTECA_PORT` variable (default `8080`).
 
-### Avvio senza Docker
+### Running without Docker
 
-Serve Node.js 20 o più recente (l'immagine usa Node 24).
+Requires Node.js 20 or newer (the image uses Node 24).
 
 ```bash
 npm install
-LIBRARY_PATHS="/percorso/libri:/altro/percorso" npm start
+LIBRARY_PATHS="/path/to/books:/another/path" npm start
 ```
 
-Apri <http://localhost:3000>. `DATA_DIR` (default `./data`) indica dove stanno database e copertine.
+Open <http://localhost:3000>. `DATA_DIR` (default `./data`) sets where the database and covers
+are stored.
 
-## Configurazione
+## Configuration
 
-| Variabile | Default | Significato |
+| Variable | Default | Meaning |
 |---|---|---|
-| `LIBRARY_PATHS` | `./sample-library` | Cartelle da indicizzare, separate da `:` |
-| `DATA_DIR` | `./data` (`/data` nel container) | Database SQLite e copertine generate |
-| `PORT` | `3000` | Porta HTTP interna |
-| `HOST` | `0.0.0.0` | Interfaccia di ascolto |
-| `RESCAN_ON_START` | `true` | Scansione automatica all'avvio |
-| `BIBLIOTECA_CONFIG` | `$DATA_DIR/config.json` | Percorso di un file di configurazione JSON |
+| `LIBRARY_PATHS` | `./sample-library` | Folders to index, separated by `:` |
+| `DATA_DIR` | `./data` (`/data` in the container) | SQLite database and generated covers |
+| `PORT` | `3000` | Internal HTTP port |
+| `HOST` | `0.0.0.0` | Listening interface |
+| `RESCAN_ON_START` | `true` | Automatic scan at startup |
+| `BIBLIOTECA_CONFIG` | `$DATA_DIR/config.json` | Path to a JSON configuration file |
 
-File di configurazione opzionale (`data/config.json`), utile se non vuoi usare vari d'ambiente:
+Optional configuration file (`data/config.json`), handy if you'd rather not use environment
+variables:
 
 ```json
 { "libraryPaths": ["/books", "/more-books"], "port": 3000 }
 ```
 
-Le variabili d'ambiente hanno la precedenza sul file.
+Environment variables take precedence over the file.
 
-## Dove stanno i dati
+## Where the data lives
 
-Tutto ciò che l'app produce sta nella cartella dati (`/data` nel container, volume Docker
+Everything the app produces lives in the data folder (`/data` in the container, Docker volume
 `biblioteca-data`):
 
 ```
 /data
-├── biblioteca.db        # database SQLite: libri, metadati, posizioni di lettura
-└── covers/              # copertine generate (JPEG)
+├── biblioteca.db        # SQLite database: books, metadata, reading positions
+└── covers/              # generated covers (JPEG)
 ```
 
-Le cartelle dei libri **non** vengono toccate: nessuna scrittura, nessun file temporaneo.
+The book folders are **not** touched: no writes, no temporary files.
 
 ### Backup
 
-Con Docker:
+With Docker:
 
 ```bash
-# ferma il container per una copia coerente del database
+# stop the container for a consistent copy of the database
 docker compose stop
 docker run --rm -v biblioteca_biblioteca-data:/data -v "$PWD":/backup alpine \
   tar czf /backup/biblioteca-backup.tar.gz -C /data .
 docker compose start
 ```
 
-Senza Docker basta copiare la cartella `DATA_DIR` (database + copertine). Per ripristinare,
-rimetti la cartella al suo posto e riavvia: la scansione successiva ritrova i file e conserva
-le modifiche manuali e le posizioni di lettura.
+Without Docker, just copy the `DATA_DIR` folder (database + covers). To restore, put the folder
+back and restart: the next scan finds the files again and keeps manual edits and reading
+positions.
 
-## Sviluppo
+## Development
 
 ```
 server/            Express + SQLite
-  index.js         API HTTP e server dei file statici
-  config.js        variabili d'ambiente e file di configurazione
-  db.js            schema e apertura del database
-  scanner.js       scansione incrementale, copertine, gestione errori per file
-  folders.js       albero delle cartelle e copertine composte 2x2
-  backfill.js      ripulisce una volta sola i record scritti da versioni precedenti
-  covers.js        copertine: normalizzazione, card di testo, segnaposto SVG
-  metadata/epub.js OPF, spine, capitoli, risorse interne all'EPUB
-  metadata/pdf.js  metadati e rendering della prima pagina con pdf.js
-  metadata/clean.js  pulizia deterministica di titoli e autori
-  pdf-cover.js     lancia il worker che estrae metadati e copertina del PDF
-  pdf-cover-worker.js  processo separato: prima pagina -> JPEG 600 px
-public/            frontend vanilla JS (nessun bundler)
-  app.js           routing, libreria, scheda libro
-  reader-pdf.js    lettore PDF: una pagina per volta, gesti Pointer Events
-  reader-epub.js   lettore EPUB (iframe isolato)
-tools/             script di supporto (vendor pdf.js, libreria di esempio, test)
-.github/workflows/ build e pubblicazione dell'immagine Docker (vedi sotto)
-sample-library/    due EPUB e due PDF di esempio
+  index.js         HTTP API and static file server
+  config.js        environment variables and configuration file
+  db.js            database schema and opening
+  scanner.js       incremental scan, covers, per-file error handling
+  folders.js       folder tree and 2x2 composite covers
+  backfill.js      one-shot cleanup of rows written by older releases
+  covers.js        covers: normalisation, text cards, SVG placeholders
+  metadata/epub.js OPF, spine, chapters, resources inside the EPUB
+  metadata/pdf.js  metadata and first-page rendering with pdf.js
+  metadata/clean.js  deterministic title and author cleanup
+  pdf-cover.js     spawns the worker that extracts PDF metadata and cover
+  pdf-cover-worker.js  separate process: first page -> 600 px JPEG
+public/            vanilla JS frontend (no bundler)
+  app.js           routing, library, book page
+  reader-pdf.js    PDF reader: one page at a time, Pointer Events gestures
+  reader-epub.js   EPUB reader (isolated iframe)
+tools/             helper scripts (pdf.js vendoring, sample library, tests)
+.github/workflows/ Docker image build and publishing (see below)
+sample-library/    two sample EPUBs and two sample PDFs
 ```
 
-Comandi utili:
+Useful commands:
 
 ```bash
-npm start                      # avvia l'app
-node tools/make-samples.mjs    # rigenera la libreria di esempio
-node tools/smoke-test.mjs      # verifica parsing metadati e rendering copertine
-node tools/clean-test.mjs      # verifica la pulizia di titoli e autori
-node tools/vendor.mjs          # ricopia pdf.js in public/vendor (eseguito da npm start)
+npm start                      # start the app
+node tools/make-samples.mjs    # regenerate the sample library
+node tools/smoke-test.mjs      # check metadata parsing and cover rendering
+node tools/clean-test.mjs      # check title and author cleanup
+node tools/vendor.mjs          # copy pdf.js into public/vendor (run by npm start)
 ```
 
-### Immagine Docker e CI
+### Docker image and CI
 
-- **Pull request**: l'immagine viene costruita su amd64 e arm64 (runner nativi), poi dentro il
-  container girano gli smoke test e si verifica che parta, indicizzi la libreria di esempio e
-  risulti `healthy`. Non viene pubblicato nulla.
-- **Push su `main`**: build multi-arch e pubblicazione su Docker Hub come `latest` e `YYYY.MM`;
-  la descrizione su Docker Hub viene aggiornata da questo README.
-- **Tag `vX.Y.Z`**: pubblica anche `X.Y.Z` e `X.Y`.
-- **Ogni 1° del mese**: ricostruzione automatica con l'ultima base `node:24-bookworm-slim`, per
-  avere le patch di sicurezza anche senza nuovi commit.
+- **Pull requests**: the image is built on amd64 and arm64 (native runners), then the smoke
+  tests run inside it and the container is checked to start, index the sample library and turn
+  `healthy`. Nothing is published.
+- **Push to `main`**: multi-arch build, published to Docker Hub as `latest` and `YYYY.MM`; the
+  Docker Hub description is updated from this README.
+- **`vX.Y.Z` tags**: also publish `X.Y.Z` and `X.Y`.
+- **On the 1st of every month**: automatic rebuild on the latest `node:24-bookworm-slim` base,
+  to pick up security fixes even without new commits.
 
-Il repository deve avere i secret `DOCKER_HUB_USERNAME` e `DOCKER_HUB_ACCESS_TOKEN`.
+The repository needs the `DOCKER_HUB_USERNAME` and `DOCKER_HUB_ACCESS_TOKEN` secrets.
 
-## Limiti noti
+## Known limitations
 
-Arricchimento online delle schede (Open Library / Google Books), collezioni e tag, account
-multiutente, annotazioni e ricerca full-text nel testo non sono implementati.
+Online metadata enrichment (Open Library / Google Books), collections and tags, multi-user
+accounts, annotations and full-text search inside the books are not implemented.
 
-Il lettore EPUB non esegue JavaScript contenuto nei libri (iframe con sandbox): i libri che
-dipendono da script per impaginare potrebbero risultare meno fedeli, ma i contenuti testuali
-e le immagini vengono mostrati correttamente.
+The EPUB reader does not run JavaScript embedded in books (sandboxed iframe): books that rely on
+scripts for their layout may look less faithful, but text and images are shown correctly.
 
-## Note
+## Notes
 
-- **Nessuna autenticazione.** Chiunque raggiunga la porta può sfogliare e scaricare i libri e
-  modificare le schede. Usala in LAN, oppure dietro un reverse proxy con login (Authelia, basic
-  auth, VPN…) se la esponi fuori casa.
-- **Realizzata con l'aiuto di Claude (Anthropic).** Controlla la configurazione prima di usarla
-  sul serio. Nessuna garanzia: le cartelle dei libri sono montate in sola lettura, ma fai
-  comunque un backup della cartella dati.
-- Contenuti dei libri, copertine e metadati appartengono ai rispettivi autori ed editori:
-  l'app serve solo a leggere file che possiedi già.
+- **No authentication.** Anyone who can reach the port can browse and download the books and
+  edit their details. Use it on your LAN, or behind a reverse proxy with login (Authelia, basic
+  auth, VPN…) if you expose it outside your home.
+- **Built with help from Claude (Anthropic).** Review the configuration before relying on it.
+  No warranty: the book folders are mounted read-only, but back up the data folder anyway.
+- Book contents, covers and metadata belong to their respective authors and publishers: the app
+  only reads files you already own.
 
-## Supporto
+## Support
 
 ⭐ Star • 🐛 Issue • 🔧 PR • ☕ <https://paypal.me/ErosNardi>
 
-## Licenza
+## License
 
-MIT, vedi [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE).
