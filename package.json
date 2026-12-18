@@ -17,7 +17,7 @@
   "dependencies": {
     "@napi-rs/canvas": "0.1.80",
     "adm-zip": "0.5.16",
-    "better-sqlite3": "11.10.0",
+    "better-sqlite3": "12.11.1",
     "express": "4.21.2",
     "pdfjs-dist": "4.10.38"
   }
