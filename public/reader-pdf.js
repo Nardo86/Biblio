@@ -128,10 +128,15 @@ export async function mount(container, { book, savePosition }) {
       standardFontDataUrl: '/vendor/pdfjs/standard_fonts/',
       cMapUrl: '/vendor/pdfjs/cmaps/',
       cMapPacked: true,
-      // Only fetch the byte ranges pdf.js actually needs: a 30 MB scan does not
-      // get pulled into memory whole.
+      // Only fetch the byte ranges pdf.js actually needs. disableStream must be
+      // true too: with streaming on, pdf.js keeps a full-file GET open next to
+      // the range requests and downloads the whole PDF before drawing page 1
+      // (measured on an 80-page / 72 MB scan: 80 MB pulled for the first page).
       disableAutoFetch: true,
-      disableStream: false,
+      disableStream: true,
+      // Larger range chunks mean one request per scanned page image (~900 KB)
+      // instead of a dozen 64 KB round trips.
+      rangeChunkSize: 1024 * 1024,
     }).promise;
   } catch (err) {
     console.warn('cannot open pdf', err);
