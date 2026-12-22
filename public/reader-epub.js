@@ -1,7 +1,9 @@
 // EPUB reader: chapters are served by the app and rendered in a sandboxed
 // same-origin iframe, with font-size / zoom controls and a saved position
 // (chapter index + scroll offset).
-export async function mount(container, { book, savePosition }) {
+import { endPanel, esc, fullscreenButton, icon, readerChrome } from './ui.js';
+
+export async function mount(container, { book, savePosition, toast }) {
   const response = await fetch(`/api/books/${book.id}/epub`);
   const data = await response.json();
   if (!response.ok) throw new Error(data.error || 'EPUB non leggibile');
@@ -19,30 +21,38 @@ export async function mount(container, { book, savePosition }) {
   container.innerHTML = `
     <div class="reader">
       <div class="reader-bar">
-        <a class="btn" href="#/book/${book.id}" style="border:0;background:transparent;color:#ddd">← Scheda</a>
-        <span class="title">${escapeHtml(book.title || 'EPUB')}</span>
-        <span class="spacer"></span>
-        <button type="button" data-act="prev-ch" title="Capitolo precedente">◀</button>
-        <select class="chapter-select" aria-label="Capitolo">
-          ${chapters.map((c) => `<option value="${c.index}">${escapeHtml(c.title || `Capitolo ${c.index + 1}`)}</option>`).join('')}
-        </select>
-        <button type="button" data-act="next-ch" title="Capitolo successivo">▶</button>
-        <button type="button" data-act="font-minus" title="Testo più piccolo">A−</button>
-        <button type="button" data-act="font-plus" title="Testo più grande">A+</button>
-        <button type="button" data-act="zoom-out" title="Riduci">−</button>
-        <span class="zoom-label">100%</span>
-        <button type="button" data-act="zoom-in" title="Ingrandisci">+</button>
+        <a class="tool" href="#/book/${book.id}" title="Torna alla scheda" aria-label="Torna alla scheda">${icon('back')}</a>
+        <span class="title">${esc(book.titleShort || book.title || 'EPUB')}</span>
+        <button type="button" class="tool" data-act="font-minus" title="Testo più piccolo" aria-label="Testo più piccolo">A−</button>
+        <button type="button" class="tool" data-act="font-plus" title="Testo più grande" aria-label="Testo più grande">A+</button>
+        <div class="tools zoom-tools">
+          <button type="button" class="tool" data-act="zoom-out" title="Riduci" aria-label="Riduci">${icon('minus')}</button>
+          <span class="zoom-label">100%</span>
+          <button type="button" class="tool" data-act="zoom-in" title="Ingrandisci" aria-label="Ingrandisci">${icon('plus')}</button>
+        </div>
+        ${fullscreenButton()}
       </div>
       <div class="epub-frame-wrap">
         <iframe class="epub-frame" title="Contenuto del libro" sandbox="allow-same-origin"></iframe>
       </div>
+      <div class="reader-bar reader-foot">
+        <button type="button" class="tool" data-act="prev-ch" title="Capitolo precedente" aria-label="Capitolo precedente">${icon('back')}</button>
+        <select class="chapter-select" aria-label="Capitolo">
+          ${chapters.map((c) => `<option value="${c.index}">${esc(c.title || `Capitolo ${c.index + 1}`)}</option>`).join('')}
+        </select>
+        <button type="button" class="tool" data-act="next-ch" title="Capitolo successivo" aria-label="Capitolo successivo">${icon('next')}</button>
+      </div>
     </div>`;
 
-  const bar = container.querySelector('.reader-bar');
+  const readerEl = container.querySelector('.reader');
   const selectEl = container.querySelector('.chapter-select');
   const zoomLabel = container.querySelector('.zoom-label');
   const iframe = container.querySelector('.epub-frame');
   selectEl.value = String(chapterIndex);
+  const chrome = readerChrome(readerEl, { toast });
+  // Last scroll position as a fraction of the chapter: turning the phone
+  // reflows the text, so the pixel offset would land somewhere else.
+  let readFraction = 0;
 
   function frameDocument() {
     try {
@@ -92,17 +102,42 @@ export async function mount(container, { book, savePosition }) {
     saveTimer = setTimeout(saveNow, 700);
   }
 
+  let area = '';
+  function onScroll() {
+    // A reflow also fires scroll events: they must not overwrite the fraction.
+    if (area === areaNow()) readFraction = scrollFraction();
+    scheduleSave();
+  }
+
+  function areaNow() {
+    return `${iframe.clientWidth}x${iframe.clientHeight}`;
+  }
+
+  const resizeObserver = new ResizeObserver(() => {
+    const doc = frameDocument();
+    if (area && area !== areaNow() && doc?.documentElement) {
+      const win = iframe.contentWindow;
+      win.scrollTo(0, readFraction * (doc.documentElement.scrollHeight - win.innerHeight));
+    }
+    area = areaNow();
+  });
+  resizeObserver.observe(iframe);
+
   function attachFrameHandlers() {
     const doc = frameDocument();
     if (!doc) return;
     applyTypography();
     try {
-      iframe.contentWindow.addEventListener('scroll', scheduleSave, { passive: true });
+      iframe.contentWindow.addEventListener('scroll', onScroll, { passive: true });
     } catch { /* ignore */ }
     // Links inside the book would leave the sandboxed chapter; keep the reader in control.
     doc.addEventListener('click', (event) => {
       const link = event.target.closest && event.target.closest('a');
-      if (!link) return;
+      if (!link) {
+        // A tap on the text shows or hides the bars; a mouse click does not.
+        if (event.pointerType && event.pointerType !== 'mouse') chrome.toggle();
+        return;
+      }
       const href = link.getAttribute('href') || '';
       if (href.startsWith('#')) return; // in-page anchor: let it scroll
       event.preventDefault();
@@ -114,9 +149,24 @@ export async function mount(container, { book, savePosition }) {
       } catch { /* ignore */ }
       pendingScroll = 0;
     }
+    readFraction = scrollFraction();
+  }
+
+  const end = endPanel(readerEl, {
+    label: 'Ricomincia dall\'inizio',
+    bookId: book.id,
+    onRestart: () => loadChapter(0),
+  });
+
+  /** Next chapter; past the last one, a panel offers to start again. */
+  function nextChapter({ wrap = true } = {}) {
+    if (chapterIndex < chapters.length - 1) loadChapter(chapterIndex + 1);
+    else if (!end.visible()) end.show();
+    else if (wrap) end.restart();
   }
 
   function loadChapter(index, { scroll = 0 } = {}) {
+    end.hide();
     chapterIndex = Math.min(Math.max(index, 0), chapters.length - 1);
     selectEl.value = String(chapterIndex);
     pendingScroll = scroll;
@@ -130,11 +180,11 @@ export async function mount(container, { book, savePosition }) {
     }, 60);
   });
 
-  bar.addEventListener('click', (event) => {
+  readerEl.addEventListener('click', (event) => {
     const action = event.target.closest('button')?.dataset.act;
     if (!action) return;
     if (action === 'prev-ch') loadChapter(chapterIndex - 1);
-    if (action === 'next-ch') loadChapter(chapterIndex + 1);
+    if (action === 'next-ch') nextChapter();
     if (action === 'font-plus' || action === 'font-minus') {
       fontSize = Math.min(Math.max(fontSize + (action === 'font-plus' ? 1 : -1), 12), 32);
       localStorage.setItem('biblio.epubFontSize', String(fontSize));
@@ -150,7 +200,7 @@ export async function mount(container, { book, savePosition }) {
 
   const onKey = (event) => {
     if (event.target.matches('input, textarea, select')) return;
-    if (event.key === 'ArrowRight' || event.key === 'PageDown') loadChapter(chapterIndex + 1);
+    if (event.key === 'ArrowRight' || event.key === 'PageDown') nextChapter({ wrap: !event.repeat });
     if (event.key === 'ArrowLeft' || event.key === 'PageUp') loadChapter(chapterIndex - 1);
   };
   window.addEventListener('keydown', onKey);
@@ -162,14 +212,10 @@ export async function mount(container, { book, savePosition }) {
   return () => {
     destroyed = true;
     clearTimeout(saveTimer);
+    chrome.destroy();
+    resizeObserver.disconnect();
     window.removeEventListener('keydown', onKey);
     window.removeEventListener('beforeunload', onUnload);
     saveNow();
   };
-}
-
-function escapeHtml(value) {
-  return String(value === null || value === undefined ? '' : value).replace(/[&<>"']/g, (c) => ({
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
-  }[c]));
 }

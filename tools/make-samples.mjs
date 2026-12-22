@@ -1,8 +1,11 @@
-// Generates the sample library (2 EPUB + 2 PDF) with original text, so the app
+// Generates the sample library (2 EPUB, 2 PDF, 2 comics, 1 DjVu) with original text, so the app
 // can be demonstrated immediately without any real books.
 // Usage: node tools/make-samples.mjs
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import AdmZip from 'adm-zip';
 import { createCanvas } from '@napi-rs/canvas';
@@ -406,4 +409,109 @@ fs.writeFileSync(
   }),
 );
 console.log('[samples] wrote sample-library/appunti_di_viaggio.pdf');
+
+// ---------- comics and DjVu ----------
+
+const COMIC_PAGES = [
+  ['#12343b', 'Il gatto', 'e la luna'],
+  ['#0f6a69', 'Una sera il gatto', 'vide la luna nel pozzo.'],
+  ['#b3372b', 'Provò a prenderla', 'con la zampa.'],
+  ['#8a5a00', 'La luna si ruppe', 'in mille pezzi.'],
+];
+
+async function comicPage([color, first, second], number) {
+  // The third page is a double spread: pages may have different proportions.
+  const width = number === 3 ? 1200 : 600;
+  const canvas = createCanvas(width, 900);
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = color;
+  ctx.fillRect(0, 0, width, 900);
+  ctx.fillStyle = '#f2a93b';
+  ctx.beginPath();
+  ctx.arc(width / 2, 300, 130, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#ffffff';
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 44px sans-serif';
+  ctx.fillText(first, width / 2, 600);
+  ctx.fillText(second, width / 2, 660);
+  ctx.font = '26px sans-serif';
+  ctx.fillText(String(number), width / 2, 850);
+  return canvas.encode('jpeg', 85);
+}
+
+const comicPages = [];
+for (const [index, page] of COMIC_PAGES.entries()) {
+  // Without leading zeros page 10 would sort before page 2 as plain text.
+  comicPages.push({ name: `pagine/${[1, 2, 9, 10][index]}.jpg`, data: await comicPage(page, index + 1) });
+}
+
+const cbz = new AdmZip();
+for (const { name, data } of comicPages) cbz.addFile(name, data);
+cbz.addFile('ComicInfo.xml', Buffer.from(`<?xml version="1.0" encoding="utf-8"?>
+<ComicInfo>
+  <Series>Il gatto e la luna</Series>
+  <Number>1</Number>
+  <Writer>Redazione Biblioteca</Writer>
+  <Year>2024</Year>
+  <LanguageISO>it</LanguageISO>
+  <Summary>Fumetto dimostrativo in quattro tavole.</Summary>
+</ComicInfo>`));
+fs.writeFileSync(path.join(OUT, 'Il gatto e la luna.cbz'), cbz.toBuffer());
+console.log('[samples] wrote sample-library/Il gatto e la luna.cbz');
+
+/** Minimal RAR 4 archive with uncompressed entries: no free tool writes RAR. */
+function buildRar(files) {
+  const block = (type, flags, body, data = Buffer.alloc(0)) => {
+    const header = Buffer.alloc(7);
+    header.writeUInt8(type, 2);
+    header.writeUInt16LE(flags, 3);
+    header.writeUInt16LE(7 + body.length, 5);
+    const full = Buffer.concat([header, body]);
+    full.writeUInt16LE(zlib.crc32(full.subarray(2)) & 0xffff, 0);
+    return Buffer.concat([full, data]);
+  };
+  const parts = [Buffer.from('526172211a0700', 'hex'), block(0x73, 0, Buffer.alloc(6))];
+  for (const { name, data } of files) {
+    const fileName = Buffer.from(name.replaceAll('/', '\\'));
+    const body = Buffer.alloc(25);
+    body.writeUInt32LE(data.length, 0); // packed size
+    body.writeUInt32LE(data.length, 4); // unpacked size
+    body.writeUInt8(2, 8); // written on Windows
+    body.writeUInt32LE(zlib.crc32(data), 9);
+    body.writeUInt32LE(0x5a210000, 13); // 2025-01-01
+    body.writeUInt8(20, 17); // version needed to extract
+    body.writeUInt8(0x30, 18); // stored
+    body.writeUInt16LE(fileName.length, 19);
+    body.writeUInt32LE(0x20, 21);
+    parts.push(block(0x74, 0x8000, Buffer.concat([body, fileName]), data));
+  }
+  parts.push(block(0x7b, 0x4000, Buffer.alloc(0)));
+  return Buffer.concat(parts);
+}
+
+fs.writeFileSync(path.join(OUT, 'fumetto_senza_metadati.cbr'), buildRar(comicPages));
+console.log('[samples] wrote sample-library/fumetto_senza_metadati.cbr');
+
+// DjVu files need the DjVuLibre encoders; without them the sample is kept.
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'biblioteca-djvu-'));
+try {
+  const pages = [];
+  for (const [index, { data }] of comicPages.slice(0, 2).entries()) {
+    const jpeg = path.join(tmp, `${index}.jpg`);
+    fs.writeFileSync(jpeg, data);
+    pages.push(path.join(tmp, `${index}.djvu`));
+    execFileSync('c44', ['-dpi', '100', jpeg, pages[index]]);
+  }
+  const target = path.join(OUT, 'Scansione di prova.djvu');
+  execFileSync('djvm', ['-c', target, ...pages]);
+  const meta = path.join(tmp, 'meta');
+  fs.writeFileSync(meta, 'title "Scansione di prova"\nauthor "Redazione Biblioteca"\nyear "1998"\n');
+  execFileSync('djvused', ['-e', `create-shared-ant; set-meta ${meta}`, '-s', target]);
+  console.log('[samples] wrote sample-library/Scansione di prova.djvu');
+} catch (err) {
+  console.warn(`[samples] DjVu sample not regenerated: ${err.message}`);
+} finally {
+  fs.rmSync(tmp, { recursive: true, force: true });
+}
 console.log('[samples] done');

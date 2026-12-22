@@ -1,0 +1,62 @@
+name: Test Build
+
+on:
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  test-build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          push: false
+          tags: biblioteca:test
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+
+      - name: Smoke tests inside the image
+        run: |
+          docker run --rm biblioteca:test node tools/smoke-test.mjs
+          docker run --rm biblioteca:test node tools/clean-test.mjs
+
+      - name: Container starts, scans the sample library and turns healthy
+        run: |
+          docker run -d --name biblioteca -p 3000:3000 \
+            -e LIBRARY_PATHS=/app/sample-library biblioteca:test
+          for i in $(seq 1 30); do
+            status=$(docker inspect -f '{{.State.Health.Status}}' biblioteca)
+            [ "$status" = healthy ] && break
+            sleep 3
+          done
+          docker logs biblioteca
+          echo "health: $status"
+          [ "$status" = healthy ]
+          # The startup scan runs in the background: wait for the 7 sample books.
+          for i in $(seq 1 20); do
+            curl -fsS http://127.0.0.1:3000/api/health | tee /dev/stderr | grep -q '"books":7' && exit 0
+            sleep 3
+          done
+          exit 1

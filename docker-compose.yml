@@ -1,7 +1,9 @@
 services:
   biblioteca:
+    # Published multi-arch image (amd64, arm64), rebuilt monthly.
+    image: nardo86/biblioteca:latest
+    # Build from this checkout instead with: docker compose up --build
     build: .
-    image: biblioteca:1.0.0
     container_name: biblioteca
     ports:
       - "${BIBLIOTECA_PORT:-8080}:3000"

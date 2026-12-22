@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Self-hosted web app to index, browse and read EPUB and PDF libraries",
+  "description": "Self-hosted web app to index, browse and read EPUB, PDF, comic (CBR/CBZ) and DjVu libraries",
   "license": "MIT",
   "engines": { "node": ">=20" },
   "scripts": {
@@ -15,10 +15,13 @@
     "test:clean": "node tools/clean-test.mjs"
   },
   "dependencies": {
+    "@fontsource-variable/bricolage-grotesque": "5.3.2",
     "@napi-rs/canvas": "0.1.80",
     "adm-zip": "0.5.16",
-    "better-sqlite3": "11.10.0",
+    "better-sqlite3": "12.11.1",
     "express": "4.21.2",
-    "pdfjs-dist": "4.10.38"
+    "node-unrar-js": "2.0.2",
+    "pdfjs-dist": "4.10.38",
+    "yauzl": "3.4.0"
   }
 }

@@ -50,6 +50,19 @@ function wrapText(ctx, text, maxWidth) {
   return lines;
 }
 
+/** Scale a page image to a cover-sized JPEG, keeping its own proportions. */
+export async function pageToCover(buffer, width = 600) {
+  const image = await loadImage(buffer);
+  const scale = Math.min(1, width / image.width);
+  const canvas = createCanvas(Math.max(1, Math.round(image.width * scale)), Math.max(1, Math.round(image.height * scale)));
+  const ctx = canvas.getContext('2d');
+  ctx.imageSmoothingQuality = 'high';
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+  return canvas.encode('jpeg', 85);
+}
+
 /** Scale/crop an arbitrary image buffer into a portrait JPEG. */
 export async function normalizeImage(buffer) {
   const image = await loadImage(buffer);

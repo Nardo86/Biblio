@@ -1,19 +1,24 @@
 # syntax=docker/dockerfile:1
 
 # ---- dependencies ----
-FROM node:20-bookworm-slim AS deps
+FROM node:24-bookworm-slim AS deps
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund
 
 # ---- runtime ----
-FROM node:20-bookworm-slim AS runtime
+FROM node:24-bookworm-slim AS runtime
 ENV NODE_ENV=production \
     DATA_DIR=/data \
     PORT=3000 \
     HOST=0.0.0.0
 
 WORKDIR /app
+
+# DjVuLibre command line tools, to read DjVu files.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends djvulibre-bin \
+ && rm -rf /var/lib/apt/lists/*
 
 # Unprivileged user: the app never needs root, libraries are mounted read-only.
 RUN groupadd --gid 10001 biblioteca \
