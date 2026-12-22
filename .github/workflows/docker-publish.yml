@@ -67,7 +67,7 @@ jobs:
           username: ${{ secrets.DOCKER_HUB_USERNAME }}
           password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
           repository: ${{ env.IMAGE_NAME }}
-          short-description: Self-hosted EPUB/PDF library with in-browser readers (single container, SQLite)
+          short-description: Self-hosted EPUB/PDF/comics/DjVu library with in-browser readers (one container)
           readme-filepath: ./README.md
           enable-url-completion: true
 

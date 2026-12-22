@@ -1,4 +1,6 @@
 // Biblioteca frontend: hash-routed vanilla JS app (library, detail, reader).
+import { esc, icon } from './ui.js';
+
 const state = {
   layout: localStorage.getItem('biblio.layout') || 'grid',
   q: '',
@@ -8,6 +10,7 @@ const state = {
   facets: null,
   libraryPaths: [],
   scanPoll: null,
+  scanning: false,
   readerCleanup: null,
 };
 
@@ -18,6 +21,7 @@ const authorEl = document.getElementById('filter-author');
 const sortEl = document.getElementById('sort');
 const rescanEl = document.getElementById('rescan');
 const toolbarEl = document.getElementById('library-toolbar');
+const toggleFiltersEl = document.getElementById('toggle-filters');
 
 const scanStatusEl = document.createElement('span');
 scanStatusEl.className = 'scan-status';
@@ -25,11 +29,6 @@ scanStatusEl.id = 'scan-status';
 toolbarEl.appendChild(scanStatusEl);
 
 // ---------- helpers ----------
-
-const esc = (value) =>
-  String(value === null || value === undefined ? '' : value).replace(/[&<>"']/g, (c) => ({
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
-  }[c]));
 
 async function api(path, options = {}) {
   const res = await fetch(path, {
@@ -85,8 +84,8 @@ function bookSubtitle(book) {
 function readingLabel(book) {
   const pos = book.position;
   if (!pos) return null;
-  if (book.format === 'pdf' && pos.page) return `pagina ${pos.page}${book.pageCount ? ` di ${book.pageCount}` : ''}`;
-  if (book.format === 'epub' && typeof pos.chapter === 'number') return `capitolo ${pos.chapter + 1}`;
+  if (book.kind !== 'epub' && pos.page) return `pagina ${pos.page}${book.pageCount ? ` di ${book.pageCount}` : ''}`;
+  if (book.kind === 'epub' && typeof pos.chapter === 'number') return `capitolo ${pos.chapter + 1}`;
   return null;
 }
 
@@ -130,12 +129,28 @@ window.addEventListener('hashchange', route);
 
 // ---------- library ----------
 
+// Entries of the format filter: the two comic archives count as one.
+const FORMAT_FILTERS = [
+  { value: 'pdf', label: 'PDF', formats: ['pdf'] },
+  { value: 'epub', label: 'EPUB', formats: ['epub'] },
+  { value: 'comic', label: 'Fumetti (CBR, CBZ)', formats: ['cbr', 'cbz'] },
+  { value: 'djvu', label: 'DjVu', formats: ['djvu'] },
+];
+
+function formatLabel(format) {
+  return format === 'djvu' ? 'DjVu' : String(format).toUpperCase();
+}
+
 function updateFacetSelects() {
   const facets = state.facets || { authors: [], formats: [] };
   const counts = new Map(facets.formats.map((f) => [f.format, f.count]));
-  formatEl.options[0].textContent = `Tutti i formati (${facets.total || 0})`;
-  formatEl.options[1].textContent = `EPUB${counts.has('epub') ? ` (${counts.get('epub')})` : ''}`;
-  formatEl.options[2].textContent = `PDF${counts.has('pdf') ? ` (${counts.get('pdf')})` : ''}`;
+  formatEl.innerHTML = `<option value="">Tutti i formati (${facets.total || 0})</option>` +
+    FORMAT_FILTERS.map(({ value, label, formats }) => {
+      const count = formats.reduce((sum, format) => sum + (counts.get(format) || 0), 0);
+      // Formats the library does not hold are left out, unless selected.
+      return count || state.format === value ? `<option value="${value}">${label} (${count})</option>` : '';
+    }).join('');
+  toggleFiltersEl.classList.toggle('has-filters', Boolean(state.format || state.author));
 
   const previous = state.author;
   authorEl.innerHTML = '<option value="">Tutti gli autori</option>' +
@@ -151,12 +166,21 @@ function bookLabel(book) {
   return book.titleShort || book.title || 'Senza titolo';
 }
 
+/** Bookmark with the reading progress, on the covers of started books. */
+function bookmark(book) {
+  if (book.progress === null || book.progress === undefined || !book.position) return '';
+  const percent = Math.round(book.progress * 100);
+  const label = percent >= 100 ? 'Finito' : `Letto al ${percent}%`;
+  return `<span class="bookmark" title="${label}" aria-label="${label}">${percent >= 100 ? '✓' : `${percent}%`}</span>`;
+}
+
 function bookCard(book) {
   const subtitle = bookSubtitle(book);
   return `<a class="card" href="#/book/${book.id}">
     <div class="cover-wrap">
       <img src="${book.coverUrl}" alt="Copertina di ${esc(bookLabel(book))}" loading="lazy">
-      <span class="badge">${esc(book.format)}</span>
+      ${bookmark(book)}
+      <span class="badge">${esc(formatLabel(book.format))}</span>
     </div>
     <div class="title">${esc(bookLabel(book))}</div>
     ${subtitle ? `<div class="author">${esc(subtitle)}</div>` : ''}
@@ -170,7 +194,7 @@ function bookRow(book) {
     <div class="t">${esc(bookLabel(book))}${book.missing ? ' <span class="missing">(mancante)</span>' : ''}</div>
     <div class="a">${esc(book.author || '—')}</div>
     <div class="y">${esc(book.year || '')}</div>
-    <div class="f">${esc(book.format)}</div>
+    <div class="f">${esc(formatLabel(book.format))}</div>
   </a>`;
 }
 
@@ -181,7 +205,7 @@ function hasFilters() {
 function filterSummary() {
   return [
     state.q ? `ricerca “${esc(state.q)}”` : null,
-    state.format ? `formato ${state.format.toUpperCase()}` : null,
+    state.format ? `formato ${FORMAT_FILTERS.find((f) => f.value === state.format).label}` : null,
     state.author ? `autore ${esc(state.author)}` : null,
   ].filter(Boolean).join(' · ');
 }
@@ -241,26 +265,40 @@ function breadcrumbHtml(crumbs) {
     items.push(last ? `<span class="current">${esc(label)}</span>` : `<a href="${href}">${esc(label)}</a>`);
   });
   return `<nav class="breadcrumb" aria-label="Percorso">
-    <span class="crumbs">${items.join('<span class="sep">/</span>')}</span>
+    <span class="crumbs">${items.join('<span aria-hidden="true">/</span>')}</span>
     <a class="btn small" href="#/books">Tutte le opere</a>
   </nav>`;
 }
 
-function continueStrip(books) {
+function progressBar(book) {
+  return `<div class="progress"><i style="width:${Math.round((book.progress || 0) * 100)}%"></i></div>`;
+}
+
+/** The last unfinished book in evidence, the other recent ones in a strip. */
+function continueSection(books) {
   if (!books.length) return '';
-  return `<section class="continue-strip">
-      <div class="section-title"><h2>Continua a leggere</h2><span class="meta">${books.length} in corso</span></div>
-      <div class="continue-list">
-        ${books.map((b) => {
-          const label = readingLabel(b) || 'in lettura';
-          const percent = b.progress ? ` · ${Math.round(b.progress * 100)}%` : '';
-          return `<a class="continue-card" href="#/read/${b.id}">
-            <img src="${b.coverUrl}" alt="">
-            <div><div class="t">${esc(bookLabel(b))}</div><div class="p">${esc(label + percent)}</div></div>
-          </a>`;
-        }).join('')}
+  const main = books.find((b) => (b.progress || 0) < 1);
+  const hero = main ? `<a class="hero" href="#/read/${main.id}">
+      <span class="hero-bg" style="background-image:url('${main.coverUrl}')"></span>
+      <img class="hero-cover" src="${main.coverUrl}" alt="">
+      <div class="hero-text">
+        <h2>Continua a leggere</h2>
+        <div class="t">${esc(bookLabel(main))}</div>
+        ${progressBar(main)}
+        <div class="p">${esc(readingLabel(main) || 'in lettura')}</div>
+        <span class="cta">${icon('open')}Riprendi</span>
       </div>
-    </section>`;
+    </a>` : '<div class="section-title"><h2>Letti di recente</h2></div>';
+  const others = books.filter((b) => b !== main);
+  const strip = others.length ? `<div class="continue-list">
+      ${others.map((b) => `<a class="continue-card" href="#/read/${b.id}">
+        <img src="${b.coverUrl}" alt="">
+        <div><div class="t">${esc(bookLabel(b))}</div>
+          <div class="p">${esc(b.progress >= 1 ? 'finito' : readingLabel(b) || 'in lettura')}</div>
+          ${progressBar(b)}</div>
+      </a>`).join('')}
+    </div>` : '';
+  return `<section class="continue">${hero}${strip}</section>`;
 }
 
 /** Home: one shelf per library root, its folders and the books in the root. */
@@ -282,7 +320,7 @@ async function renderHome() {
       ? `<div class="section-title"><h2>${esc(root.name)}</h2><span class="meta">${esc(root.libraryRoot)}</span></div>`
       : '';
     const folders = root.folders.length
-      ? `<div class="subhead">${plural(root.folderCount, 'cartella', 'cartelle')}</div>${folderGrid(root.folders)}`
+      ? folderGrid(root.folders)
       : '';
     const books = root.books.length
       ? `<div class="subhead">Libri nella radice (${root.directCount})</div>${bookCollection(root.books)}`
@@ -290,11 +328,11 @@ async function renderHome() {
     return `<section class="root-section">${heading}${folders}${books}</section>`;
   }).join('');
 
-  viewEl.innerHTML = `${continueStrip(cont.books)}
+  viewEl.innerHTML = `${continueSection(cont.books)}
     <div class="section-title">
       <h2>Cartelle</h2>
       <span class="meta">${plural(total, 'opera', 'opere')} in tutta la libreria</span>
-      <a class="btn small push" href="#/books">Tutte le opere</a>
+      <a class="btn small" href="#/books">Tutte le opere</a>
     </div>
     ${home.roots.length ? sections : emptyLibraryHtml()}`;
 }
@@ -380,17 +418,6 @@ async function renderFlat({ folderId = null } = {}) {
       renderRoute();
     });
   }
-  const backLink = document.getElementById('back-link');
-  if (backLink) {
-    backLink.addEventListener('click', (event) => {
-      clearFilters();
-      const target = backLink.getAttribute('href');
-      if (location.hash === target) {
-        event.preventDefault();
-        renderRoute();
-      }
-    });
-  }
 }
 
 function clearFilters() {
@@ -416,23 +443,28 @@ async function renderDetail(id) {
   const rawTitle = book.titleRaw && book.titleRaw !== book.title ? book.titleRaw : null;
   const rawAuthor = book.authorRaw && book.authorRaw !== book.author ? book.authorRaw : null;
 
+  const edited = Object.values(book.edited).some(Boolean);
+  const flag = (field) => (book.edited[field] ? '<span class="edited-flag">manuale</span>' : '');
+
   viewEl.innerHTML = `
-    <div class="section-title"><a class="btn" href="#/">← Cartelle</a></div>
+    <div class="detail-bg" style="background-image:url('${book.coverUrl}')"></div>
+    <div class="section-title"><a class="btn small" style="margin:0" href="#/">${icon('back')}Cartelle</a></div>
     <div class="detail">
       <div class="cover-col">
-        <img class="cover" src="${book.coverUrl}" alt="Copertina di ${esc(book.title)}">
+        <div class="cover-wrap">${bookmark(book)}<img src="${book.coverUrl}" alt="Copertina di ${esc(book.title)}"></div>
       </div>
       <div>
         <h1>${esc(book.title || 'Senza titolo')}</h1>
         <div class="byline">${esc(bookSubtitle(book) || 'Autore sconosciuto')}</div>
         <div class="actions">
-          <a class="btn primary" href="${readHref}">${positionLabel ? `Continua (${esc(positionLabel)})` : 'Leggi'}</a>
-          <a class="btn" href="/api/books/${book.id}/file" target="_blank" rel="noopener">Apri file originale</a>
+          <a class="btn primary" href="${readHref}">${icon('open')}${positionLabel ? `Riprendi da ${esc(positionLabel)}` : 'Leggi'}</a>
+          <a class="btn" href="/api/books/${book.id}/file" target="_blank" rel="noopener">${icon('download')}File originale</a>
         </div>
         ${book.missing ? '<p class="missing">Il file non è più presente nella cartella della libreria.</p>' : ''}
-        ${book.scanError ? `<p class="missing">Errore di lettura metadati: ${esc(book.scanError)}</p>` : ''}
+        ${book.scanError ? `<p class="missing">Errore di lettura: ${esc(book.scanError)}</p>` : ''}
+        ${book.description ? `<div class="description">${esc(book.description)}</div>` : ''}
         <dl>
-          <dt>Formato</dt><dd>${esc(book.format.toUpperCase())}</dd>
+          <dt>Formato</dt><dd>${esc(formatLabel(book.format))}</dd>
           <dt>Anno</dt><dd>${esc(book.year || '—')}</dd>
           <dt>Lingua</dt><dd>${esc(book.language || '—')}</dd>
           <dt>Editore</dt><dd>${esc(book.publisher || '—')}</dd>
@@ -440,23 +472,21 @@ async function renderDetail(id) {
           <dt>Percorso</dt><dd>${esc(book.relPath || '')}</dd>
           <dt>Dimensione</dt><dd>${formatBytes(book.size)}</dd>
           <dt>Aggiunto</dt><dd>${formatDate(book.addedAt)}</dd>
-          <dt>Copertina</dt><dd>${book.coverUrl.includes('?') ? (book.coverFile || 'generata') : '—'}</dd>
           ${rawTitle ? `<dt>Titolo originale</dt><dd>${esc(rawTitle)}</dd>` : ''}
           ${rawAuthor ? `<dt>Autore originale</dt><dd>${esc(rawAuthor)}</dd>` : ''}
         </dl>
-        ${book.description ? `<div class="desc-title">Descrizione</div><div class="description">${esc(book.description)}</div>` : '<p class="meta">Nessuna descrizione disponibile.</p>'}
 
-        <div class="editor">
-          <h3>Modifica i dati ${book.edited.title || book.edited.author || book.edited.year || book.edited.description ? '<span class="edited-flag">modificato a mano</span>' : ''}</h3>
+        <details class="editor">
+          <summary>Modifica i dati ${edited ? '<span class="edited-flag">modificato a mano</span>' : ''}</summary>
           <form id="edit-form">
             <div class="fields">
-              <label>Titolo ${book.edited.title ? '<span class="edited-flag">manuale</span>' : ''}
+              <label>Titolo ${flag('title')}
                 <input name="title" value="${esc(book.title || '')}"></label>
-              <label>Autore ${book.edited.author ? '<span class="edited-flag">manuale</span>' : ''}
+              <label>Autore ${flag('author')}
                 <input name="author" value="${esc(book.author || '')}"></label>
-              <label>Anno ${book.edited.year ? '<span class="edited-flag">manuale</span>' : ''}
+              <label>Anno ${flag('year')}
                 <input name="year" value="${esc(book.year || '')}"></label>
-              <label class="wide">Descrizione ${book.edited.description ? '<span class="edited-flag">manuale</span>' : ''}
+              <label class="wide">Descrizione ${flag('description')}
                 <textarea name="description">${esc(book.description || '')}</textarea></label>
             </div>
             <div class="row-actions">
@@ -465,7 +495,7 @@ async function renderDetail(id) {
             </div>
             <p class="hint">I campi modificati a mano non vengono sovrascritti dalle scansioni successive.</p>
           </form>
-        </div>
+        </details>
       </div>
     </div>`;
 
@@ -505,8 +535,12 @@ async function renderReader(id) {
   try {
     const book = await api(`/api/books/${id}`);
     if (book.missing) throw new Error('Il file non è più disponibile su disco.');
-    const module = await import(book.format === 'pdf' ? '/reader-pdf.js' : '/reader-epub.js');
-    state.readerCleanup = await module.mount(viewEl, { book, savePosition });
+    const module = await import(book.kind === 'epub' ? './reader-epub.js' : './reader-pages.js');
+    const cleanup = await module.mount(viewEl, { book, savePosition, toast });
+    // Left while the book was still opening: close it, or it stays alive.
+    const now = parseRoute();
+    if (now.name === 'read' && now.id === id) state.readerCleanup = cleanup;
+    else cleanup();
   } catch (err) {
     document.body.classList.remove('reading');
     viewEl.innerHTML = `<div class="empty"><h3>Impossibile aprire il libro</h3><p>${esc(err.message)}</p>
@@ -520,17 +554,22 @@ async function pollScan() {
   try {
     const status = await api('/api/scan/status');
     if (status.running) {
+      state.scanning = true;
       rescanEl.disabled = true;
       scanStatusEl.innerHTML = `<span class="spinner"></span>Scansione ${status.processed}/${status.total}`;
       state.scanPoll = setTimeout(pollScan, 800);
       return;
     }
     rescanEl.disabled = false;
+    scanStatusEl.textContent = '';
+    if (!state.scanning) return; // nothing was running: the page is up to date
+    state.scanning = false;
     const result = status.lastResult;
     if (result) {
-      scanStatusEl.textContent = `${result.added} nuovi · ${result.updated} aggiornati · ${result.skipped} invariati${result.missing ? ` · ${result.missing} mancanti` : ''}${result.errors ? ` · ${result.errors} errori` : ''}`;
-    } else {
-      scanStatusEl.textContent = '';
+      const details = [
+        [result.added, 'nuovi'], [result.updated, 'aggiornati'], [result.missing, 'mancanti'], [result.errors, 'errori'],
+      ].filter(([count]) => count).map(([count, label]) => `${count} ${label}`);
+      toast(`Scansione finita: ${details.join(', ') || 'nessuna novità'}`);
     }
     const current = parseRoute();
     if (current.name !== 'book' && current.name !== 'read') await route();
@@ -543,6 +582,7 @@ async function startScan() {
   try {
     await api('/api/scan', { method: 'POST' });
     toast('Scansione avviata');
+    state.scanning = true; // a quick scan may be over before the first poll
     clearTimeout(state.scanPoll);
     pollScan();
   } catch (err) {
@@ -574,6 +614,10 @@ sortEl.addEventListener('change', () => {
   renderRoute();
 });
 rescanEl.addEventListener('click', startScan);
+toggleFiltersEl.addEventListener('click', () => {
+  const open = toolbarEl.classList.toggle('open');
+  toggleFiltersEl.setAttribute('aria-expanded', String(open));
+});
 
 for (const button of document.querySelectorAll('.view-toggle button')) {
   button.addEventListener('click', () => {

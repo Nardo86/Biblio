@@ -15,6 +15,11 @@ ENV NODE_ENV=production \
 
 WORKDIR /app
 
+# DjVuLibre command line tools, to read DjVu files.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends djvulibre-bin \
+ && rm -rf /var/lib/apt/lists/*
+
 # Unprivileged user: the app never needs root, libraries are mounted read-only.
 RUN groupadd --gid 10001 biblioteca \
  && useradd --uid 10001 --gid biblioteca --no-create-home --shell /usr/sbin/nologin biblioteca

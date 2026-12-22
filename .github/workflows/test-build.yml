@@ -54,9 +54,9 @@ jobs:
           docker logs biblioteca
           echo "health: $status"
           [ "$status" = healthy ]
-          # The startup scan runs in the background: wait for the 4 sample books.
+          # The startup scan runs in the background: wait for the 7 sample books.
           for i in $(seq 1 20); do
-            curl -fsS http://127.0.0.1:3000/api/health | tee /dev/stderr | grep -q '"books":4' && exit 0
+            curl -fsS http://127.0.0.1:3000/api/health | tee /dev/stderr | grep -q '"books":7' && exit 0
             sleep 3
           done
           exit 1

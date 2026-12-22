@@ -7,13 +7,14 @@ import { readEpubMetadata, firstChapterText } from './metadata/epub.js';
 import { cleanTitle, cleanAuthor, shortTitle } from './metadata/clean.js';
 import { coverKeyFor, coverPathFor, normalizeImage, renderTextCover, writeCoverFile } from './covers.js';
 import { inspectPdfInChild } from './pdf-cover.js';
+import { inspectPages } from './pages.js';
+import { formatOf, kindOf, stripBookExtension } from './formats.js';
 import { rebuildFolders, relDirOf } from './folders.js';
 
-const SUPPORTED = new Set(['.epub', '.pdf']);
 const SKIP_DIRS = new Set(['.git', 'node_modules', '__MACOSX', '.Trash', '.Trashes', '@eaDir', '$RECYCLE.BIN']);
 
 export function titleFromFilename(filePath) {
-  let base = path.basename(String(filePath)).replace(/\.(epub|pdf)$/i, '');
+  let base = stripBookExtension(filePath);
   base = base.replace(/[_]+/g, ' ').replace(/-{1,}/g, ' ').replace(/\s+/g, ' ').trim();
   if (!base) return 'Senza titolo';
   const words = base.split(' ');
@@ -58,8 +59,8 @@ function walkDirectory(root) {
         continue;
       }
       if (!entry.isFile() && !entry.isSymbolicLink()) continue;
-      const ext = path.extname(entry.name).toLowerCase();
-      if (!SUPPORTED.has(ext)) continue;
+      const format = formatOf(entry.name);
+      if (!format) continue;
       let stat;
       try {
         stat = fs.statSync(full);
@@ -69,7 +70,7 @@ function walkDirectory(root) {
       if (!stat.isFile()) continue;
       files.push({
         path: full,
-        format: ext === '.pdf' ? 'pdf' : 'epub',
+        format,
         size: stat.size,
         mtime: Math.floor(stat.mtimeMs),
         root,
@@ -326,13 +327,16 @@ export class ScanManager {
       publisher: null, pageCount: null, coverFile: null, coverSource: null, error: null,
     };
 
-    // PDFs are parsed and covered in a child process: opening a 30 MB scan and
-    // rasterising its first page must never block the HTTP server, and a file
-    // that makes the child fail is logged and skipped without stopping the scan.
-    if (file.format === 'pdf') {
+    // PDFs, comics and DjVu files are parsed and covered in a child process:
+    // opening a 30 MB scan and rasterising its first page must never block the
+    // HTTP server, and a file that makes the child fail is logged and skipped
+    // without stopping the scan.
+    if (kindOf(file.format) !== 'epub') {
       const target = coverPathFor(this.config.coversDir, coverKeyFor(file.path));
       try {
-        const job = await inspectPdfInChild(file.path, { coverPath: target.path, coverWidth: 600 });
+        const job = file.format === 'pdf'
+          ? await inspectPdfInChild(file.path, { coverPath: target.path, coverWidth: 600 })
+          : await inspectPages(file.path, { coverPath: target.path });
         const m = job.metadata || {};
         meta.title = m.title || null;
         meta.author = m.author || null;
@@ -346,7 +350,10 @@ export class ScanManager {
           meta.coverSource = 'rendered';
         }
       } catch (err) {
-        console.warn(`[scan] pdf error on ${file.path}: ${err.message}`);
+        console.warn(`[scan] ${file.format} error on ${file.path}: ${err.message}`);
+        // An archive that cannot be opened cannot be read either: say so on the
+        // book page, and try again at the next scan.
+        if (file.format !== 'pdf') meta.error = err.message.slice(0, 500);
       }
       if (!meta.title) meta.title = titleFromFilename(file.path);
       return applyCleanMetadata(meta);
@@ -392,17 +399,13 @@ export class ScanManager {
 
   async buildCover(file, parsed, meta = {}) {
     const key = coverKeyFor(file.path);
-    if (file.format === 'epub' && parsed && parsed.coverData) {
+    if (parsed && parsed.coverData) {
       try {
         const jpeg = await normalizeImage(parsed.coverData);
         return { file: writeCoverFile(this.config.coversDir, key, jpeg), source: 'epub' };
       } catch (err) {
         console.warn(`[cover] cannot decode EPUB cover for ${file.path}: ${err.message}`);
       }
-    }
-    if (file.format === 'pdf') {
-      // Handled by the cover worker in processFile.
-      return { file: null, source: null };
     }
     // EPUB without a usable cover image: draw the first content page as text.
     // The grid label (short title) is what fits on a cover.

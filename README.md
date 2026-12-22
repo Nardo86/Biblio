@@ -1,6 +1,6 @@
 # Biblioteca
 
-Self-hosted library for EPUB and PDF files: it indexes the folders you point it at, shows the
+Self-hosted library for EPUB, PDF, comic (CBR, CBZ) and DjVu files: it indexes the folders you point it at, shows the
 covers and lets you read the books right in the browser. It runs in a single Docker container
 with an embedded SQLite database: no external services, no network calls at runtime.
 
@@ -18,9 +18,9 @@ The user interface is in Italian.
   demand from the *Scansiona* (Scan) button. It is incremental: files already indexed with the
   same size and modification time are skipped, files gone from disk are marked as missing.
 - **Metadata** from EPUB (title, author, year, language, description, publisher) and PDF (Info
-  dictionary and XMP). When missing, the title is derived from the file name.
+  dictionary and XMP), comics (`ComicInfo.xml`) and DjVu. When missing, the title is derived from the file name.
 - **Covers**: the EPUB cover image when there is one, otherwise **only the first page** of the
-  PDF at reduced scale (600 px wide) or the first text page of the EPUB rendered as an image.
+  PDF, comic or DjVu at reduced scale (600 px wide) or the first text page of the EPUB rendered as an image.
   Books with no cover get a deterministic coloured card with their initials. Everything is
   generated locally; PDF metadata and covers are extracted in a separate process, so a 30 MB
   scan does not block the rest of the app.
@@ -36,14 +36,20 @@ The user interface is in Italian.
 - **Library**: grid or list view of all the works, search on title and author (always global),
   filters by author and format, sorting. Book page with all the details and manual editing of
   title/author/year/description (manual edits are never overwritten by later scans).
-- **PDF reader** with pdf.js bundled in the app (no CDN): one page at a time, rendered in the
-  browser and released as soon as you leave it, so even a scanned PDF with hundreds of pages
-  stays light. The file is downloaded in pieces (HTTP range requests), only the parts the open
-  page needs. Pointer Events gestures: pinch zoom (100%–1000%), two-finger pan, swipe to turn
-  the page, double tap to reapply the last zoom level centred on the tapped point. Arrow keys,
-  mouse wheel and the toolbar work on desktop too.
+- **Page reader** for PDFs, comics and DjVu: one page at a time, always fitted to the screen as it
+  is at that moment (turning the phone included). Pointer Events gestures: pinch zoom
+  (100%–1000%), two-finger pan, swipe to turn the page, double tap to reapply the last zoom level
+  centred on the tapped point, single tap to show or hide the bars. **Full screen** button (or the
+  `F` key) where the browser supports it; on a phone held sideways the bars start hidden. Arrow
+  keys, mouse wheel, page slider and toolbar work on desktop too. Going past the last page offers
+  to start again from the first.
+  - PDFs are drawn in the browser by pdf.js, bundled in the app (no CDN), and downloaded in pieces
+    (HTTP range requests): opening a 60 MB scan takes about 5 MB, next page included.
+  - Comics are CBR (RAR 4 and 5, solid archives included) and CBZ; the container is recognised from
+    its content, so a `.cbr` that is really a ZIP works. Password-protected archives do not.
+  - DjVu pages are rendered on the server by DjVuLibre.
 - **EPUB reader** served by the app, with chapters in an isolated iframe, text size control and
-  zoom. The reading position (PDF page + zoom level, EPUB chapter + scroll) is saved and restored
+  zoom. The reading position (page + zoom level, EPUB chapter + scroll) is saved and restored
   when you reopen the book; the home page shows *Continua a leggere* (Continue reading).
 
 ## Quick start with Docker
@@ -75,7 +81,7 @@ docker compose up -d
 Then open <http://localhost:8080>: the first scan starts on its own.
 
 To try it without touching your books, clone the repository and use the bundled
-`docker-compose.yml`, which mounts the sample library (`sample-library/`, four books with
+`docker-compose.yml`, which mounts the sample library (`sample-library/`, seven books with
 covers):
 
 ```bash
@@ -116,7 +122,8 @@ The published port is set with the `BIBLIOTECA_PORT` variable (default `8080`).
 
 ### Running without Docker
 
-Requires Node.js 20 or newer (the image uses Node 24).
+Requires Node.js 20 or newer (the image uses Node 24). DjVu files also need the DjVuLibre
+command line tools (`apt install djvulibre-bin`); everything else works without them.
 
 ```bash
 npm install
@@ -186,28 +193,36 @@ server/            Express + SQLite
   folders.js       folder tree and 2x2 composite covers
   backfill.js      one-shot cleanup of rows written by older releases
   covers.js        covers: normalisation, text cards, SVG placeholders
+  formats.js       supported formats, by file extension
   metadata/epub.js OPF, spine, chapters, resources inside the EPUB
   metadata/pdf.js  metadata and first-page rendering with pdf.js
+  metadata/comic.js  CBR/CBZ archives: page list, pages, ComicInfo.xml
+  metadata/djvu.js   DjVu metadata and pages, through DjVuLibre
   metadata/clean.js  deterministic title and author cleanup
   pdf-cover.js     spawns the worker that extracts PDF metadata and cover
   pdf-cover-worker.js  separate process: first page -> 600 px JPEG
+  pages.js         client of the worker that opens comics and DjVu files
+  pages-worker.js  separate process: metadata, covers and pages as pictures
 public/            vanilla JS frontend (no bundler)
   app.js           routing, library, book page
-  reader-pdf.js    PDF reader: one page at a time, Pointer Events gestures
+  ui.js            icons, reader bars, full screen
+  reader-pages.js  page reader: one page at a time, Pointer Events gestures
+  source-pdf.js    its pages for PDFs (pdf.js)
+  source-images.js its pages for comics and DjVu (pictures from the server)
   reader-epub.js   EPUB reader (isolated iframe)
-tools/             helper scripts (pdf.js vendoring, sample library, tests)
+tools/             helper scripts (pdf.js and font vendoring, sample library, tests)
 .github/workflows/ Docker image build and publishing (see below)
-sample-library/    two sample EPUBs and two sample PDFs
+sample-library/    two sample EPUBs, two PDFs, two comics and one DjVu
 ```
 
 Useful commands:
 
 ```bash
 npm start                      # start the app
-node tools/make-samples.mjs    # regenerate the sample library
+node tools/make-samples.mjs    # regenerate the sample library (the DjVu one needs djvulibre-bin)
 node tools/smoke-test.mjs      # check metadata parsing and cover rendering
 node tools/clean-test.mjs      # check title and author cleanup
-node tools/vendor.mjs          # copy pdf.js into public/vendor (run by npm start)
+node tools/vendor.mjs          # copy pdf.js and the font into public/vendor (run by npm start)
 ```
 
 ### Docker image and CI

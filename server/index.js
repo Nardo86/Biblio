@@ -16,6 +16,8 @@ import {
   renderFolderCover,
   runFolderBackfill,
 } from './folders.js';
+import { FORMATS, kindOf } from './formats.js';
+import { readPage } from './pages.js';
 import { getEpubChapters, getEpubChapter, getEpubAsset } from './metadata/epub.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -56,6 +58,7 @@ function serializeBook(row, positionRow) {
     authorRaw: row.author_raw || null,
     year: row.year,
     format: row.format,
+    kind: kindOf(row.format),
     language: row.language,
     description: row.description,
     publisher: row.publisher,
@@ -66,6 +69,7 @@ function serializeBook(row, positionRow) {
     relPath: row.rel_path,
     libraryRoot: row.library_root,
     size: row.size,
+    mtime: row.mtime,
     addedAt: row.added_at,
     updatedAt: row.updated_at,
     edited: {
@@ -178,7 +182,10 @@ app.get('/api/books', (req, res) => {
     where.push("(LOWER(b.title) LIKE @q ESCAPE '\\' OR LOWER(IFNULL(b.author, '')) LIKE @q ESCAPE '\\')");
     params.q = `%${likeEscape(q.toLowerCase())}%`;
   }
-  if (format === 'epub' || format === 'pdf') {
+  // "comic" groups the two comic archives, which readers see as one format.
+  if (format === 'comic') {
+    where.push("b.format IN ('cbr', 'cbz')");
+  } else if (Object.hasOwn(FORMATS, format)) {
     where.push('b.format = @format');
     params.format = format;
   }
@@ -375,9 +382,31 @@ app.get('/api/books/:id/file', (req, res) => {
   const row = getBookRow(req.params.id);
   if (!row) return res.status(404).json({ error: 'Libro non trovato' });
   if (!fs.existsSync(row.path)) return res.status(410).json({ error: 'File non più disponibile' });
-  res.set('Content-Type', row.format === 'pdf' ? 'application/pdf' : 'application/epub+zip');
+  res.set('Content-Type', FORMATS[row.format]?.mime || 'application/octet-stream');
   res.set('Content-Disposition', `inline; filename="${encodeURIComponent(path.basename(row.path))}"`);
   res.sendFile(row.path, { acceptRanges: true });
+});
+
+// One page of a comic or DjVu file, as a picture.
+app.get('/api/books/:id/pages/:number', async (req, res) => {
+  const row = getBookRow(req.params.id);
+  if (!row) return res.status(404).json({ error: 'Libro non trovato' });
+  if (kindOf(row.format) !== 'images') return res.status(400).json({ error: 'Formato senza pagine immagine' });
+  const number = Number(req.params.number);
+  if (!Number.isInteger(number) || number < 1 || (row.page_count && number > row.page_count)) {
+    return res.status(404).json({ error: 'Pagina inesistente' });
+  }
+  if (!fs.existsSync(row.path)) return res.status(410).json({ error: 'File non più disponibile' });
+  try {
+    const { data, contentType } = await readPage(row.path, number);
+    res.set('Content-Type', contentType);
+    // The reader adds the file's mtime to the URL, so a page never goes stale.
+    res.set('Cache-Control', 'private, max-age=604800, immutable');
+    res.send(Buffer.from(data));
+  } catch (err) {
+    console.warn(`[pages] page ${number} of ${row.path}: ${err.message}`);
+    res.status(500).json({ error: `Impossibile leggere la pagina: ${err.message}` });
+  }
 });
 
 app.get('/api/books/:id/epub', (req, res) => {
@@ -492,8 +521,11 @@ app.get('/api/scan/status', (req, res) => {
 
 // ---------- static frontend ----------
 
+app.use('/vendor/fonts', express.static(path.join(ROOT, 'public', 'vendor', 'fonts'), { maxAge: '30d' }));
 app.use('/vendor/pdfjs', express.static(path.join(ROOT, 'public', 'vendor', 'pdfjs'), { maxAge: '1h' }));
-app.use(express.static(path.join(ROOT, 'public'), { index: 'index.html', maxAge: '5m' }));
+// The frontend is always revalidated (ETag): its modules must come from the
+// same release, an old app.js cannot load the readers of a new one.
+app.use(express.static(path.join(ROOT, 'public'), { index: 'index.html', maxAge: 0 }));
 app.get(/^\/(?!api\/).*/, (req, res) => {
   res.sendFile(path.join(ROOT, 'public', 'index.html'));
 });
